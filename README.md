@@ -18,7 +18,7 @@ Every line of code that runs on a provider's workstation or server lives in this
    - Every downloaded model weight and runtime pack is verified against its expected `SHA-256` digest before activation.
    - Zip/tar.gz extraction and CAS storage enforce strict path-traversal (`Zip Slip`) and symlink confinement guards plus SSRF dial-time IP validation.
 3. **Subprocess Sandboxing & Deterministic Cleanup**:
-   -Inference engines (`llama-server`, `ggml-rpc-server`, `diffusion`, `whisper`, and optional sidecars) run with sanitized environment variables (sensitive `*_TOKEN`, `*_SECRET`, and `*_PASSWORD` keys stripped) and deterministic teardown so zero orphan processes hold VRAM or ports on exit.
+   - Inference engines (`llama-server`, `ggml-rpc-server`, `diffusion`, `whisper`, and optional sidecars) run with sanitized environment variables (sensitive `*_TOKEN`, `*_SECRET`, and `*_PASSWORD` keys stripped) and deterministic teardown so zero orphan processes hold VRAM or ports on exit.
 4. **Outbound Reverse WebSocket Tunnel (`/ws/worker`)**:
    - Connects outbound over `wss://` (with `http://`/`ws://` restricted to loopback and RFC 1918 private LANs unless explicitly overridden for local testing) — zero inbound firewall port-forwarding required.
 5. **Cryptographic Dynamic Network Bootstrap (`Ed25519` Signed `network.json`)**:
@@ -62,15 +62,39 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=wi
 sha256sum dist/gpu-worker-windows-amd64.exe dist/gpu-worker-linux-amd64
 ```
 
-### Run Architecture, Unit & Integration Suites
+### Run Validation, Architecture, Unit & Integration Suites
 ```powershell
+.\validate.bat
+# Or run Go checks directly on Linux/macOS:
 CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go test -race ./...
 ```
 
 ---
 
-## CLI Usage
+## CLI & Environment Reference
+
+Flags override environment variables and persisted `config.json`. Explicit `--gateway` / `GPU_GRID_GATEWAY` values pin the target endpoint (`gatewayPinned: true`); otherwise, the worker discovers the active Gateway via signed `network.json` bootstrap manifests.
+
+| CLI Flag | Environment Variable(s) | Description / Default |
+| :--- | :--- | :--- |
+| `--gateway` | `GPU_GRID_GATEWAY` | Gateway HTTP/HTTPS URL (falls back to `GGWKBOOT` EXE trailer if present) |
+| `--bootstrap-url` | `GPU_GRID_BOOTSTRAP_URL` | Comma-separated `Ed25519`-signed `network.json` manifest mirror URLs |
+| `--token` | `GRID_WORKER_TOKEN`, `GPU_GRID_TOKEN` | Provider worker token (`wk_...`) |
+| `--name` | `GPU_GRID_NAME` | Worker node display label |
+| `--devices` | `GPU_GRID_DEVICES` | Comma-separated Vulkan GPU IDs or `all` |
+| `--model-mode` | `GPU_GRID_MODEL_MODE` | Model assignment mode (`auto` or `multi`) |
+| `--models` | `GPU_GRID_MODELS` | Comma-separated model IDs when `--model-mode=multi` |
+| `--backends`, `--enabled-backends` | `GPU_GRID_BACKENDS`, `ENABLED_BACKENDS` | Comma-separated enabled inference backends |
+| `--cdn-models-url` | `GPU_GRID_CDN_MODELS_URL`, `CDN_MODELS_BASE_URL` | CDN base URL for content-addressed model pulls |
+| `--insecure-ws` | `GPU_GRID_INSECURE_WS`, `INSECURE_WS` | Allow plaintext `ws://` tunnels to public hosts (default `false`) |
+| `--mode`, `--schedule` | `GPU_GRID_SCHEDULE_MODE` | Execution schedule (`always` or `idle`) |
+| `--idle-sec` | `GPU_GRID_IDLE_SEC` | Idle seconds before resuming in `idle` mode (`15..3600`, default `120`) |
+| `--solo-boot-timeout-sec` | `GPU_GRID_SOLO_BOOT_TIMEOUT_SEC`, `SOLO_ENGINE_BOOT_TIMEOUT_SEC` | `SOLO` engine startup timeout in seconds (`5..1800`, default `120`) |
+| `--data-dir` | `GPU_GRID_DATA_DIR` | Local cache and runtime directory (`<UserCacheDir>/gpu-grid-worker`) |
+| `--config` | `GPU_GRID_CONFIG` | Path to persisted `config.json` (`<data-dir>/config.json`) |
+| — | `GPU_GRID_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANG` | UI and error localization (`en` or `pt-BR`) |
+| `--autostart`, `--headless`, `--no-browser`, `--list-devices` | — | CLI-only execution toggles and Vulkan hardware probe |
 
 ```bash
 # Probe local Vulkan GPUs
