@@ -11,8 +11,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics \
     GPU_GRID_DATA_DIR=/var/lib/gpu-grid-worker
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates tzdata libvulkan1 libgomp1 \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata libvulkan1 libglvnd0 libgl1 libglx0 libegl1 libx11-6 libxext6 libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /usr/share/vulkan/icd.d \
+    && printf '{"file_format_version":"1.0.0","ICD":{"library_path":"libGLX_nvidia.so.0","api_version":"1.3"}}\n' > /usr/share/vulkan/icd.d/nvidia_icd.json \
     && rm -f /etc/machine-id /var/lib/dbus/machine-id \
     && mkdir -p /var/lib/gpu-grid-worker
 COPY --from=builder /out/gpu-grid-worker /usr/local/bin/gpu-grid-worker
