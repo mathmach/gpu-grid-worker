@@ -13,18 +13,18 @@ import (
 
 func (e *Engine) ensureSelectedModelsPreDownloaded(ctx context.Context, gen uint64, gwHTTP, workerToken string) bool {
 	e.mu.Lock()
-	mode := e.modelMode
-	selected := append([]string(nil), e.selectedModels...)
+	mode := string(e.modelMode)
+	selected := nodecore.ModelIDStrings(e.selectedModels)
 	e.mu.Unlock()
 
-	if mode != protocol.ModelModeMulti || len(selected) == 0 || e.portal == nil || e.modelCache == nil {
+	if mode != protocol.ModelModeMulti || len(selected) == 0 || e.auth.portal == nil || e.sup.modelCache == nil {
 		return true
 	}
 	if !e.waitWhilePausedPreDownload(ctx, gen) {
 		return false
 	}
 
-	artifacts, err := e.portal.ResolvePreDownloadArtifacts(ctx, gwHTTP, workerToken, selected)
+	artifacts, err := e.auth.portal.ResolvePreDownloadArtifacts(ctx, gwHTTP, workerToken, selected)
 	if err != nil {
 		return e.handlePreDownloadFailure(ctx, gen, err)
 	}
@@ -137,7 +137,7 @@ func (e *Engine) downloadVerifiedArtifactSpec(
 	if err != nil {
 		return err
 	}
-	_, _, err = e.modelCache.EnsureModelCached(ctx, dataDir, art.ModelID, fileName, validURL, art.ModelSHA256, onProgress)
+	_, _, err = e.sup.modelCache.EnsureModelCached(ctx, dataDir, art.ModelID, fileName, validURL, art.ModelSHA256, onProgress)
 	return err
 }
 
@@ -165,7 +165,7 @@ func (e *Engine) downloadPreDownloadBundle(
 		if err != nil {
 			return err
 		}
-		if _, _, err := e.modelCache.EnsureModelCached(ctx, dataDir, cacheKey, comp.FileName, validURL, cleanSHA, onProgress); err != nil {
+		if _, _, err := e.sup.modelCache.EnsureModelCached(ctx, dataDir, cacheKey, comp.FileName, validURL, cleanSHA, onProgress); err != nil {
 			return err
 		}
 	}
@@ -222,10 +222,10 @@ func (e *Engine) setPreDownloadProgress(gen uint64, modelID string, index, total
 	e.mu.Lock()
 	current := e.running && e.runGen == gen
 	if current {
-		if !e.manualPaused {
+		if !e.sched.manualPaused {
 			e.status = StatusPreDownloading
 		}
-		e.preDownloadModelID = modelID
+		e.preDownloadModelID = nodecore.ModelID(nodecore.NormalizeModelID(modelID))
 		e.preDownloadIndex = index
 		e.preDownloadTotal = total
 		e.preDownloadPct = pct

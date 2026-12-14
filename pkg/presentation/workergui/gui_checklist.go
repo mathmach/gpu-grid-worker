@@ -147,18 +147,37 @@ func ResolveModelRowFitLabel(
 	diskFreeProbed bool,
 	l GUILabels,
 ) string {
-	if diskFreeProbed && m.FileSizeMiB > 0 && !nodecore.WorkerHasCachedSHA256(cachedDigests, m.ModelSHA256) && diskFreeMiB < m.FileSizeMiB {
+	comps := make([]nodecore.BundleComponent, 0, len(m.BundleComponents))
+	for _, comp := range m.BundleComponents {
+		comps = append(comps, nodecore.BundleComponent{
+			SHA256:    comp.SHA256,
+			SizeBytes: comp.SizeBytes,
+		})
+	}
+	cat := nodecore.ResolveModelFitCategory(nodecore.ModelFitInput{
+		ModelSHA256:    m.ModelSHA256,
+		FileSizeMiB:    m.FileSizeMiB,
+		TargetVRAMMiB:  m.TargetVramMiB,
+		BlockCount:     m.BlockCount,
+		Task:           m.Task,
+		Format:         m.Format,
+		AllowsMesh:     m.AllowsMesh,
+		Components:     comps,
+		CheckedVRAMMiB: checkedVRAM,
+		CachedDigests:  cachedDigests,
+		DiskFreeMiB:    diskFreeMiB,
+		DiskFreeProbed: diskFreeProbed,
+	})
+	switch cat {
+	case nodecore.ModelFitInsufficientDisk:
 		return l.FitInsufficientDisk
-	}
-	if checkedVRAM > 0 && m.TargetVramMiB > 0 && checkedVRAM < m.TargetVramMiB {
-		task, err := nodecore.ParseModelTask(m.Task)
-		format := nodecore.ModelFormat(strings.ToLower(strings.TrimSpace(m.Format)))
-		if err == nil && m.BlockCount > 0 && nodecore.AllowsMeshTopology(task, format) {
-			return l.FitMesh
-		}
+	case nodecore.ModelFitMesh:
+		return l.FitMesh
+	case nodecore.ModelFitInsufficientVRAM:
 		return l.FitInsufficientVRAM
+	default:
+		return l.FitSolo
 	}
-	return l.FitSolo
 }
 
 func FormatModelRowCaption(lang string, m protocol.CatalogModelView, fit string, cached bool) string {

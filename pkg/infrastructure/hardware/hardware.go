@@ -56,29 +56,6 @@ var (
 		"radeon 890m",
 		"radeon 880m",
 	}
-
-	virtualNICPrefixes = []string{
-		"lo",
-		"docker",
-		"veth",
-		"br-",
-		"virbr",
-		"cni",
-		"flannel",
-		"calico",
-		"weave",
-		"kube",
-		"tun",
-		"tap",
-		"utun",
-		"wg",
-		"tailscale",
-		"zerotier",
-		"vboxnet",
-		"vmnet",
-		"wsl",
-		"vethernet",
-	}
 )
 
 func ErrNoVulkanGPU() error {
@@ -168,7 +145,7 @@ func collectStableHardwareMACs() []string {
 			continue
 		}
 		fallback = append(fallback, mac)
-		if iface.Flags&net.FlagPointToPoint == 0 && !isVirtualOrOverlayNIC(iface.Name) {
+		if iface.Flags&net.FlagPointToPoint == 0 && !nodecore.IsVirtualNetworkInterface(iface.Name) {
 			physical = append(physical, mac)
 		}
 	}
@@ -178,16 +155,6 @@ func collectStableHardwareMACs() []string {
 	}
 	slices.Sort(chosen)
 	return slices.Compact(chosen)
-}
-
-func isVirtualOrOverlayNIC(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	for _, prefix := range virtualNICPrefixes {
-		if strings.HasPrefix(lower, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 func ProbeVulkanGPUs(ctx context.Context, runtimeDir string) ([]protocol.GpuInfo, error) {

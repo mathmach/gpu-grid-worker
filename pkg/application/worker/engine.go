@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/derr"
@@ -17,217 +16,189 @@ import (
 )
 
 type Engine struct {
-	machineID         string
-	hostPID           int
-	controlPort       int
-	dataDir           string
-	allowInsecureWS   bool
-	cdnModelsBaseURL  string
-	hardware          HardwareInspector
-	idle              IdleDetector
-	rpc               RPCSupervisor
-	solo              SoloSupervisor
-	tunnel            TunnelDialer
-	archive           ArchiveVerifier
-	modelCache        ModelCacheVerifier
-	cacheInventory    ModelCacheInventoryPort
-	configStore       ConfigStore
-	gatewayClient     GatewayClient
-	portal            WorkerPortalPort
-	bootstrap         NetworkBootstrapPort
-	browser           BrowserLauncher
-	runtimeFS         RuntimeFS
-	loopback          LoopbackTransport
-	loopbackRelay     LoopbackRelayPort
-	logger            *slog.Logger
-	reconnectDelay    time.Duration
-	idlePollInterval  time.Duration
-	pauseDrainTimeout time.Duration
-	soloBootTimeout   time.Duration
+	machineID        nodecore.MachineID
+	hostPID          int
+	controlPort      int
+	dataDir          string
+	allowInsecureWS  bool
+	cdnModelsBaseURL string
+	hardware         HardwareInspector
+	configStore      ConfigStore
+	logger           *slog.Logger
+
+	auth        *AuthService
+	boot        *BootstrapService
+	sched       *Scheduler
+	tunnelCoord *TunnelCoordinator
+	sup         *EngineSupervisor
 
 	lifecycleMu sync.Mutex
 	settingsMu  sync.Mutex
-	bootstrapMu sync.Mutex
-	pauseMu     sync.Mutex
-	runtimeMu   sync.Mutex
 	meshPeerMu  sync.Mutex
 	cfgWriteMu  sync.Mutex
 	mu          sync.Mutex
 	obsMu       sync.Mutex
 
-	cachedIdleSec atomic.Int64
+	startInFlight   bool
+	lifecycleOpDone chan struct{}
+	bootCancel      context.CancelFunc
+	cfgCommitGen    uint64
+	cfgWriterActive bool
+	cfgWriteQueue   []configWriteReq
 
 	nextSubID   uint64
 	subscribers map[uint64]chan Snapshot
 
-	language                string
-	uiMode                  string
-	currency                nodecore.DisplayCurrency
-	gatewayURL              string
-	bootGatewayPinned       bool
-	gatewayPinned           bool
-	bootstrapVersion        uint64
-	bootstrapURLs           []string
-	discoveredBootstrapURLs []string
-	bootstrapPubKeys        []string
-	workerToken             string
-	workerName              string
-	accountEmail            string
-	browserAuth             *pendingBrowserAuth
-	lastCompletedAuthState  string
-	preDownloadModelID      string
-	preDownloadPct          int
-	preDownloadIndex        int
-	preDownloadTotal        int
-	poolID                  string
-	poolRole                string
-	meshRole                string
-	executionMode           string
-	soloStatus              string
-	soloModelID             string
-	cachedModelSHA256s      []string
-	diskFreeMiB             int
-	diskFreeProbed          bool
-	probedBackends          []string
-	remotePackBackends      []string
-	enabledBackends         []string
-	enabledBackendsSet      bool
-	orderBookRank           int
-	rttMs                   int64
-	clearingPer1M           float64
-	modelMode               string
-	selectedModels          []string
-	activeModelID           string
-	waitingReason           string
-	missingVramMiB          int
-	catalogModels           []protocol.CatalogModelView
-	scheduleMode            string
-	scheduleConfigured      bool
-	idleThresholdSec        int
-	idleStatus              string
-	idleUnavailableLogged   bool
-	manualPaused            bool
-	autoPaused              bool
-	pauseDraining           bool
-	drainGen                uint64
-	drainCancel             context.CancelFunc
-	idleSeconds             int
-	reliabilityPct          float64
-	detectedGPUs            []protocol.GpuInfo
-	selectedIDs             []string
-	running                 bool
-	status                  string
-	sessionState            nodecore.WorkerSessionState
-	assignedLayers          int
-	totalLayers             int
-	sharePct                float64
-	blocksProcessed         int64
-	tokensProcessed         int64
-	computeUnitsProcessed   int64
-	priorBlocks             int64
-	priorTokens             int64
-	priorComputeUnits       int64
-	sessStateBlocks         int64
-	sessStateTokens         int64
-	sessStateComputeUnits   int64
-	sessCreditBlocks        int64
-	sessCreditTokens        int64
-	sessCreditComputeUnits  int64
-	lastWorkerStateSeq      uint64
-	lastStateSeq            uint64
-	minObservedBalance      float64
-	balance                 float64
-	lastError               string
-	logs                    []string
+	language          string
+	uiMode            nodecore.WorkerUIMode
+	currency          nodecore.DisplayCurrency
+	gatewayURL        nodecore.GatewayURL
+	bootGatewayPinned bool
+	gatewayPinned     bool
+	workerToken       nodecore.WorkerToken
+	workerName        string
+	accountEmail      string
 
-	runGen         uint64
-	loopDone       chan struct{}
-	activeSendJSON func(protocol.ControlMsg) error
-	activeStreams  *tunnelStreams
-	runCtx         context.Context
-	cancelRun      context.CancelFunc
-	runtimeDir     string
-	localPort      int
-	activeGPUs     []protocol.GpuInfo
-	rpcGen         uint64
-	rpcProc        RunningRPCProcess
-	soloPort       int
-	soloProc       RunningRPCProcess
-	soloGen        uint64
-	soloCancel     context.CancelFunc
-	relayStops     []func()
-	meshPeerGen    uint64
-	meshPeerCancel context.CancelFunc
+	preDownloadModelID nodecore.ModelID
+	preDownloadPct     int
+	preDownloadIndex   int
+	preDownloadTotal   int
+
+	poolID        nodecore.PoolID
+	poolRole      string
+	meshRole      string
+	executionMode string
+	soloStatus    string
+	soloModelID   nodecore.ModelID
+
+	cachedModelSHA256s []string
+	diskFreeMiB        int
+	diskFreeProbed     bool
+	enabledBackends    []nodecore.EngineBackend
+	enabledBackendsSet bool
+	orderBookRank      int
+	rttMs              int64
+	clearingPer1M      float64
+	modelMode          nodecore.ModelSelectionMode
+	selectedModels     []nodecore.ModelID
+	activeModelID      nodecore.ModelID
+	waitingReason      string
+	missingVramMiB     int
+	catalogModels      []protocol.CatalogModelView
+
+	idleSeconds            int
+	reliabilityPct         float64
+	detectedGPUs           []protocol.GpuInfo
+	selectedIDs            []string
+	running                bool
+	status                 string
+	sessionState           nodecore.WorkerSessionState
+	assignedLayers         int
+	totalLayers            int
+	sharePct               float64
+	blocksProcessed        int64
+	tokensProcessed        int64
+	computeUnitsProcessed  int64
+	priorBlocks            int64
+	priorTokens            int64
+	priorComputeUnits      int64
+	sessStateBlocks        int64
+	sessStateTokens        int64
+	sessStateComputeUnits  int64
+	sessCreditBlocks       int64
+	sessCreditTokens       int64
+	sessCreditComputeUnits int64
+	lastWorkerStateSeq     uint64
+	lastStateSeq           uint64
+	minObservedBalance     float64
+	balance                float64
+	lastError              string
+	logs                   []string
+
+	runGen     uint64
+	loopDone   chan struct{}
+	runCtx     context.Context
+	cancelRun  context.CancelFunc
+	runtimeDir string
 }
 
 func NewEngine(deps Dependencies) *Engine {
 	deps = normalizeDependencies(deps)
 	boot := deps.Boot
 	dataDir := resolveWorkerDataDir(boot.DataDir, deps.ConfigStore)
-	defaultHost, hostPID := resolveHostDefaults(deps.RuntimeFS)
-	var machineID string
+	defaultHost, hostPID := resolveHostDefaults(deps.HostInfo)
+	var machineID nodecore.MachineID
 	if deps.Hardware != nil {
-		machineID = deps.Hardware.MachineFingerprint()
+		machineID = nodecore.MachineID(strings.TrimSpace(deps.Hardware.MachineFingerprint()))
 	}
 
 	idleInitial := deps.Idle.UserIdleSeconds()
 	ctrlPort := boot.ControlPort
 	if ctrlPort <= 0 {
-		ctrlPort = 17771
+		ctrlPort = nodecore.DefaultWorkerControlPort
 	}
 	eng := &Engine{
-		machineID:         machineID,
-		hostPID:           hostPID,
-		controlPort:       ctrlPort,
-		dataDir:           dataDir,
-		allowInsecureWS:   boot.AllowInsecureWS,
-		hardware:          deps.Hardware,
+		machineID:       machineID,
+		hostPID:         hostPID,
+		controlPort:     ctrlPort,
+		dataDir:         dataDir,
+		allowInsecureWS: boot.AllowInsecureWS,
+		hardware:        deps.Hardware,
+		configStore:     deps.ConfigStore,
+		logger:          deps.Logger,
+		language:        resolveInitialLanguage(boot.DefaultLanguage),
+		uiMode:          nodecore.WorkerUISimple,
+		gatewayURL:      nodecore.GatewayURL(unconfiguredLocalGatewayStub),
+		workerName:      defaultHost,
+		soloStatus:      SoloStatusIdle,
+		modelMode:       nodecore.ModelModeAuto,
+		idleSeconds:     idleInitial,
+		reliabilityPct:  100.0,
+		status:          "STOPPED",
+		sessionState:    nodecore.WorkerClosed,
+	}
+	eng.auth = &AuthService{eng: eng, portal: deps.Portal, browser: deps.Browser}
+	eng.boot = &BootstrapService{eng: eng, bootstrap: deps.Bootstrap, gatewayClient: deps.GatewayClient, archive: deps.Archive, runtimeFS: deps.RuntimeFS}
+	eng.sched = &Scheduler{
+		eng:               eng,
 		idle:              deps.Idle,
-		rpc:               deps.RPC,
-		solo:              deps.Solo,
-		tunnel:            deps.Tunnel,
-		archive:           deps.Archive,
-		modelCache:        deps.ModelCache,
-		cacheInventory:    deps.CacheInventory,
-		configStore:       deps.ConfigStore,
-		gatewayClient:     deps.GatewayClient,
-		portal:            deps.Portal,
-		bootstrap:         deps.Bootstrap,
-		browser:           deps.Browser,
-		runtimeFS:         deps.RuntimeFS,
-		loopback:          deps.Loopback,
-		loopbackRelay:     deps.LoopbackRelay,
-		logger:            deps.Logger,
-		reconnectDelay:    DefaultReconnectDelay,
 		idlePollInterval:  2 * time.Second,
 		pauseDrainTimeout: DefaultPauseDrainTimeout,
-		soloBootTimeout:   boot.SoloEngineBootTimeout,
-		language:          resolveInitialLanguage(boot.DefaultLanguage),
-		uiMode:            string(nodecore.WorkerUISimple),
-		gatewayURL:        "http://127.0.0.1:8000",
-		workerName:        defaultHost,
-		soloStatus:        SoloStatusIdle,
-		modelMode:         string(nodecore.ModelModeAuto),
-		scheduleMode:      string(nodecore.ScheduleAlways),
+		scheduleMode:      nodecore.ScheduleAlways,
 		idleThresholdSec:  DefaultIdleThresholdSec,
-		idleSeconds:       idleInitial,
-		reliabilityPct:    100.0,
-		status:            "STOPPED",
-		sessionState:      nodecore.WorkerClosed,
 	}
-	eng.cachedIdleSec.Store(int64(idleInitial))
+	eng.sched.cachedIdleSec.Store(int64(idleInitial))
+	eng.tunnelCoord = &TunnelCoordinator{
+		eng:             eng,
+		tunnel:          deps.Tunnel,
+		tunnelKeepalive: deps.TunnelKeepalive,
+		loopback:        deps.Loopback,
+		loopbackRelay:   deps.LoopbackRelay,
+		reconnectDelay:  DefaultReconnectDelay,
+	}
+	eng.sup = &EngineSupervisor{
+		eng:             eng,
+		rpc:             deps.RPC,
+		boundRPC:        deps.BoundRPC,
+		solo:            deps.Solo,
+		soloPool:        deps.SoloPool,
+		backendFilter:   deps.BackendFilter,
+		modelCache:      deps.ModelCache,
+		cacheInventory:  deps.CacheInventory,
+		soloBootTimeout: boot.SoloEngineBootTimeout,
+	}
 	eng.cleanupLegacyStagingDirs()
 	eng.initBootstrapConfig(boot)
 	if strings.TrimSpace(boot.EmbeddedGatewayURL) != "" {
 		if normEmb, err := eng.validateAndNormalizeGateway(boot.EmbeddedGatewayURL); err == nil {
-			eng.gatewayURL = normEmb
+			eng.gatewayURL = nodecore.GatewayURL(normEmb)
 		}
 	}
 	eng.loadPersistedConfig()
 	eng.applyBootOverrides(boot)
 	eng.syncSoloEnabledBackends()
-	eng.idleStatus = resolveIdleStatus(eng.scheduleMode, eng.idleSeconds)
-	eng.probedBackends = eng.probeBackendsForRuntime(eng.ResolveExistingRuntimeDir())
+	eng.sched.idleStatus = resolveIdleStatus(string(eng.sched.scheduleMode), eng.idleSeconds)
+	eng.boot.probedBackends = eng.probeBackendsForRuntime(eng.ResolveExistingRuntimeDir())
 	eng.refreshDiskAndCacheInventory()
 	return eng
 }
@@ -242,64 +213,28 @@ func normalizeDependencies(deps Dependencies) Dependencies {
 	if deps.Tunnel == nil {
 		deps.Tunnel = noopTunnelDialer{}
 	}
-	populateOptionalRoleAdapters(&deps)
 	if deps.Logger == nil {
 		deps.Logger = slog.New(slog.NewJSONHandler(io.Discard, nil))
 	}
 	return deps
 }
 
-func populateOptionalRoleAdapters(deps *Dependencies) {
-	if deps.ModelCache == nil && deps.Archive != nil {
-		if mc, ok := deps.Archive.(ModelCacheVerifier); ok {
-			deps.ModelCache = mc
-		}
-	}
-	if deps.CacheInventory == nil {
-		deps.CacheInventory = resolveFallbackCacheInventory(deps.ModelCache, deps.Archive)
-	}
-	if deps.LoopbackRelay == nil && deps.Loopback != nil {
-		if lr, ok := deps.Loopback.(LoopbackRelayPort); ok {
-			deps.LoopbackRelay = lr
-		}
-	}
-	if deps.Portal == nil && deps.GatewayClient != nil {
-		if p, ok := deps.GatewayClient.(WorkerPortalPort); ok {
-			deps.Portal = p
-		}
-	}
-}
-
-func resolveFallbackCacheInventory(mc ModelCacheVerifier, arc ArchiveVerifier) ModelCacheInventoryPort {
-	if inv, ok := mc.(ModelCacheInventoryPort); ok {
-		return inv
-	}
-	if inv, ok := arc.(ModelCacheInventoryPort); ok {
-		return inv
-	}
-	return nil
-}
-
 func (e *Engine) syncSoloEnabledBackends() {
-	filter, ok := e.solo.(DynamicBackendFilter)
-	if !ok || filter == nil {
+	if e.sup.backendFilter == nil {
 		return
 	}
 	e.mu.Lock()
 	var configured []string
-	if e.enabledBackendsSet {
-		configured = make([]string, len(e.enabledBackends))
-		copy(configured, e.enabledBackends)
-	} else if len(e.enabledBackends) > 0 {
-		configured = append([]string(nil), e.enabledBackends...)
+	if e.enabledBackendsSet || len(e.enabledBackends) > 0 {
+		configured = nodecore.EngineBackendStrings(e.enabledBackends)
 	}
 	e.mu.Unlock()
-	filter.SetEnabledBackends(configured)
+	e.sup.backendFilter.SetEnabledBackends(configured)
 }
 
-func resolveHostDefaults(fs RuntimeFS) (string, int) {
-	if fs != nil {
-		host, pid := fs.DefaultHostInfo()
+func resolveHostDefaults(info HostInfoPort) (string, int) {
+	if info != nil {
+		host, pid := info.DefaultHostInfo()
 		if strings.TrimSpace(host) != "" {
 			return host, pid
 		}
@@ -316,13 +251,13 @@ func resolveInitialLanguage(defaultLang string) string {
 }
 
 func (e *Engine) sampleIdleSeconds() int {
-	sec := e.idle.UserIdleSeconds()
-	e.cachedIdleSec.Store(int64(sec))
+	sec := e.sched.idle.UserIdleSeconds()
+	e.sched.cachedIdleSec.Store(int64(sec))
 	return sec
 }
 
 func (e *Engine) MachineID() string {
-	return e.machineID
+	return string(e.machineID)
 }
 
 func (e *Engine) advanceSessionStateLocked(target nodecore.WorkerSessionState) {
@@ -333,17 +268,23 @@ func (e *Engine) advanceSessionStateLocked(target nodecore.WorkerSessionState) {
 		e.sessionState = next
 		return
 	}
+	if e.sessionState == nodecore.WorkerQuarantined {
+		e.logger.Warn("worker_illegal_session_transition", "from", string(e.sessionState), "to", string(target))
+		return
+	}
 	if target == nodecore.WorkerInPool {
 		if next, ok := tryViaIntermediateSessionState(e.sessionState, nodecore.WorkerIdle, target); ok {
 			e.sessionState = next
+			return
 		}
-		return
 	}
 	if target == nodecore.WorkerPauseDraining {
 		if next, ok := tryViaIntermediateSessionState(e.sessionState, nodecore.WorkerInPool, target); ok {
 			e.sessionState = next
+			return
 		}
 	}
+	e.logger.Warn("worker_illegal_session_transition", "from", string(e.sessionState), "to", string(target))
 }
 
 func tryViaIntermediateSessionState(
@@ -388,10 +329,10 @@ func (e *Engine) setLastError(msg string) {
 }
 
 func (e *Engine) Snapshot() StatusSnapshot {
-	idleCached := int(e.cachedIdleSec.Load())
+	idleCached := int(e.sched.cachedIdleSec.Load())
 	e.mu.Lock()
 	e.idleSeconds = idleCached
-	e.idleStatus = resolveIdleStatus(e.scheduleMode, idleCached)
+	e.sched.idleStatus = resolveIdleStatus(string(e.sched.scheduleMode), idleCached)
 	snap := e.buildSnapshotLocked()
 	e.mu.Unlock()
 	return snap
@@ -403,31 +344,31 @@ func (e *Engine) buildSnapshotLocked() StatusSnapshot {
 	if soloStatus == "" {
 		soloStatus = SoloStatusIdle
 	}
-	soloModel := e.soloModelID
+	soloModel := string(e.soloModelID)
 	if soloModel == "" && soloStatus == SoloStatusReady {
-		soloModel = e.activeModelID
+		soloModel = string(e.activeModelID)
 	}
 	return StatusSnapshot{
 		Currency:              string(e.currency),
 		Language:              e.language,
-		UIMode:                e.uiMode,
+		UIMode:                string(e.uiMode),
 		PID:                   e.hostPID,
 		OS:                    runtime.GOOS,
 		Arch:                  runtime.GOARCH,
-		MachineID:             e.machineID,
-		GatewayURL:            e.gatewayURL,
+		MachineID:             string(e.machineID),
+		GatewayURL:            string(e.gatewayURL),
 		GatewayPinned:         e.gatewayPinned || e.bootGatewayPinned,
-		BootstrapVersion:      e.bootstrapVersion,
-		WorkerToken:           e.workerToken,
-		HasWorkerToken:        strings.TrimSpace(e.workerToken) != "",
-		BrowserAuthPending:    e.browserAuth != nil && time.Now().UTC().Before(e.browserAuth.expiresAt),
+		BootstrapVersion:      e.boot.bootstrapVersion,
+		WorkerToken:           string(e.workerToken),
+		HasWorkerToken:        !e.workerToken.IsZero(),
+		BrowserAuthPending:    e.auth.browserAuth != nil && time.Now().UTC().Before(e.auth.browserAuth.expiresAt),
 		WorkerName:            e.workerName,
 		AccountEmail:          e.accountEmail,
-		PreDownloadModelID:    e.preDownloadModelID,
+		PreDownloadModelID:    string(e.preDownloadModelID),
 		PreDownloadPct:        e.preDownloadPct,
 		PreDownloadIndex:      e.preDownloadIndex,
 		PreDownloadTotal:      e.preDownloadTotal,
-		PoolID:                e.poolID,
+		PoolID:                string(e.poolID),
 		PoolRole:              e.poolRole,
 		MeshRole:              e.meshRole,
 		ExecutionMode:         e.executionMode,
@@ -437,22 +378,22 @@ func (e *Engine) buildSnapshotLocked() StatusSnapshot {
 		DiskFreeMiB:           e.diskFreeMiB,
 		DiskFreeProbed:        e.diskFreeProbed,
 		SupportedBackends:     e.effectiveBackendsLocked(),
-		EnabledBackends:       append([]string(nil), e.enabledBackends...),
+		EnabledBackends:       nodecore.EngineBackendStrings(e.enabledBackends),
 		OrderBookRank:         e.orderBookRank,
 		RttMs:                 e.rttMs,
 		ClearingPer1M:         e.clearingPer1M,
-		ModelMode:             e.modelMode,
-		SelectedModels:        append([]string(nil), e.selectedModels...),
-		ActiveModelID:         e.activeModelID,
+		ModelMode:             string(e.modelMode),
+		SelectedModels:        nodecore.ModelIDStrings(e.selectedModels),
+		ActiveModelID:         string(e.activeModelID),
 		WaitingReason:         e.waitingReason,
 		MissingVramMiB:        e.missingVramMiB,
 		CatalogModels:         append([]protocol.CatalogModelView(nil), e.catalogModels...),
-		ScheduleMode:          e.scheduleMode,
-		IdleThresholdSec:      e.idleThresholdSec,
-		IdleStatus:            e.idleStatus,
-		ManualPaused:          e.manualPaused,
-		AutoPaused:            e.autoPaused,
-		PauseDraining:         e.pauseDraining,
+		ScheduleMode:          string(e.sched.scheduleMode),
+		IdleThresholdSec:      e.sched.idleThresholdSec,
+		IdleStatus:            e.sched.idleStatus,
+		ManualPaused:          e.sched.manualPaused,
+		AutoPaused:            e.sched.autoPaused,
+		PauseDraining:         e.sched.pauseDraining,
 		Paused:                paused,
 		PauseReason:           pauseReason,
 		IdleSeconds:           e.idleSeconds,
@@ -476,9 +417,6 @@ func (e *Engine) buildSnapshotLocked() StatusSnapshot {
 }
 
 func (e *Engine) SetLanguage(lang string) string {
-	e.settingsMu.Lock()
-	defer e.settingsMu.Unlock()
-
 	resolved, err := nodecore.ParseWorkerLanguage(lang)
 	if err != nil {
 		e.mu.Lock()
@@ -488,32 +426,44 @@ func (e *Engine) SetLanguage(lang string) string {
 		e.notifyObservers()
 		return cur
 	}
+	e.settingsMu.Lock()
 	e.mu.Lock()
 	e.language = resolved
+	e.cfgCommitGen++
+	cfg := e.buildPersistedConfigLocked()
 	e.mu.Unlock()
-	e.persistConfig()
+	e.settingsMu.Unlock()
+
+	if saveErr := e.saveConfigSync(cfg); saveErr != nil {
+		e.logger.Warn("worker_config_write_failed", "error", saveErr.Error())
+	}
 	e.notifyObservers()
 	return resolved
 }
 
 func (e *Engine) UpdateSelectedGPUs(ids []string) {
-	e.settingsMu.Lock()
-	defer e.settingsMu.Unlock()
-
 	var clean []string
 	for _, id := range ids {
 		if t := strings.TrimSpace(id); t != "" {
 			clean = append(clean, t)
 		}
 	}
+	e.settingsMu.Lock()
 	e.mu.Lock()
 	if e.running {
 		e.mu.Unlock()
+		e.settingsMu.Unlock()
 		return
 	}
 	e.selectedIDs = clean
+	e.cfgCommitGen++
+	cfg := e.buildPersistedConfigLocked()
 	e.mu.Unlock()
-	e.persistConfig()
+	e.settingsMu.Unlock()
+
+	if saveErr := e.saveConfigSync(cfg); saveErr != nil {
+		e.logger.Warn("worker_config_write_failed", "error", saveErr.Error())
+	}
 	e.notifyObservers()
 }
 
@@ -526,27 +476,115 @@ func (e *Engine) UpdateModelPreferences(mode string, selectedModels []string) er
 }
 
 func (e *Engine) Start(params StartParams) error {
-	e.lifecycleMu.Lock()
-	defer e.lifecycleMu.Unlock()
-	return e.startLocked(params)
+	return e.StartContext(context.Background(), params)
 }
 
-func (e *Engine) startLocked(params StartParams) error {
-	e.mu.Lock()
-	alreadyRunning := e.running
-	e.mu.Unlock()
-	if alreadyRunning {
-		return nil
+func (e *Engine) StartContext(ctx context.Context, params StartParams) error {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	if err := e.applyStartParams(params); err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	e.RefreshNetworkBootstrap(context.Background())
+	bootCtx, bootCancel, opDone, fastReturn, err := e.beginStartLifecycle(ctx, params)
+	if fastReturn || err != nil {
+		return err
+	}
+	completed := false
+	defer func() {
+		if !completed {
+			e.finishStartLifecycleAborted(bootCancel, opDone)
+		}
+	}()
 
-	gwURL, tok, hasDetected, err := e.validatePreStartTokenAndGateway()
+	gwURL, tok, wName, chosen, err := e.prepareBootStart(bootCtx)
 	if err != nil {
 		return err
 	}
+
+	gen, loopDone, runCtx, cfg, committed := e.commitStartedRun(bootCtx, bootCancel, opDone, chosen)
+	completed = true
+	if !committed {
+		return context.Canceled
+	}
+	if saveErr := e.saveConfigSync(cfg); saveErr != nil {
+		e.logger.Warn("worker_config_write_failed", "error", saveErr.Error())
+	}
+	e.notifyObservers()
+	go e.workerLoop(runCtx, gen, loopDone, gwURL, tok, wName, chosen)
+	return nil
+}
+
+func (e *Engine) prepareBootStart(bootCtx context.Context) (string, string, string, []protocol.GpuInfo, error) {
+	e.RefreshNetworkBootstrap(bootCtx)
+	gwURL, tok, hasDetected, err := e.validatePreStartTokenAndGateway()
+	if err != nil {
+		return "", "", "", nil, err
+	}
+	if err := e.ensureStartHardwareScanned(bootCtx, gwURL, hasDetected); err != nil {
+		return "", "", "", nil, err
+	}
+	if bootCtx.Err() != nil {
+		return "", "", "", nil, bootCtx.Err()
+	}
+	chosen, wName, err := e.prepareLaunchState()
+	if err != nil {
+		return "", "", "", nil, err
+	}
+	return gwURL, tok, wName, chosen, nil
+}
+
+func (e *Engine) beginStartLifecycle(ctx context.Context, params StartParams) (context.Context, context.CancelFunc, chan struct{}, bool, error) {
+	for {
+		e.lifecycleMu.Lock()
+		e.mu.Lock()
+		if e.running {
+			e.mu.Unlock()
+			e.lifecycleMu.Unlock()
+			return nil, nil, nil, true, nil
+		}
+		if e.startInFlight && e.lifecycleOpDone != nil {
+			waitCh := e.lifecycleOpDone
+			e.mu.Unlock()
+			e.lifecycleMu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return nil, nil, nil, true, ctx.Err()
+			}
+		}
+		bootCtx, bootCancel := context.WithCancel(ctx)
+		opDone := make(chan struct{})
+		e.startInFlight = true
+		e.lifecycleOpDone = opDone
+		e.bootCancel = bootCancel
+		e.mu.Unlock()
+		e.lifecycleMu.Unlock()
+
+		if err := e.applyStartParams(params); err != nil {
+			e.finishStartLifecycleAborted(bootCancel, opDone)
+			return nil, nil, nil, true, err
+		}
+		return bootCtx, bootCancel, opDone, false, nil
+	}
+}
+
+func (e *Engine) finishStartLifecycleAborted(bootCancel context.CancelFunc, opDone chan struct{}) {
+	cancelIfNonNil(bootCancel)
+	e.lifecycleMu.Lock()
+	e.mu.Lock()
+	if e.lifecycleOpDone == opDone {
+		e.startInFlight = false
+		e.lifecycleOpDone = nil
+		e.bootCancel = nil
+	}
+	e.mu.Unlock()
+	e.lifecycleMu.Unlock()
+	close(opDone)
+}
+
+func (e *Engine) ensureStartHardwareScanned(ctx context.Context, gwURL string, hasDetected bool) error {
 	if e.hardware == nil {
 		msg := "HardwareProbeError: hardware inspector is not configured"
 		e.mu.Lock()
@@ -556,56 +594,116 @@ func (e *Engine) startLocked(params StartParams) error {
 		e.notifyObservers()
 		return derr.New(derr.CodeNoVulkanGPU, 422, msg, nil)
 	}
-	if !hasDetected {
-		if err := e.ScanGPUs(context.Background(), gwURL); err != nil {
-			return err
+	if hasDetected {
+		return nil
+	}
+	return e.ScanGPUs(ctx, gwURL)
+}
+
+func (e *Engine) commitStartedRun(
+	bootCtx context.Context,
+	bootCancel context.CancelFunc,
+	opDone chan struct{},
+	chosen []protocol.GpuInfo,
+) (uint64, chan struct{}, context.Context, PersistedConfig, bool) {
+	runCtx, cancel := context.WithCancel(context.Background())
+	loopDone := make(chan struct{})
+
+	e.lifecycleMu.Lock()
+	e.mu.Lock()
+	aborted := bootCtx.Err() != nil || e.lifecycleOpDone != opDone
+	if aborted {
+		if e.lifecycleOpDone == opDone {
+			e.startInFlight = false
+			e.lifecycleOpDone = nil
+			e.bootCancel = nil
 		}
+		e.mu.Unlock()
+		e.lifecycleMu.Unlock()
+		cancel()
+		cancelIfNonNil(bootCancel)
+		close(opDone)
+		return 0, nil, nil, PersistedConfig{}, false
 	}
 
-	chosen, wName, err := e.prepareLaunchState()
+	e.runGen++
+	gen := e.runGen
+	e.loopDone = loopDone
+	e.runCtx = runCtx
+	e.cancelRun = cancel
+	e.sup.activeGPUs = chosen
+	e.running = true
+	e.soloStatus = SoloStatusIdle
+	e.soloModelID = ""
+	e.status = "STARTING"
+	e.startInFlight = false
+	e.lifecycleOpDone = nil
+	e.bootCancel = nil
+	cfg := e.buildPersistedConfigLocked()
+	e.mu.Unlock()
+	e.lifecycleMu.Unlock()
+
+	cancelIfNonNil(bootCancel)
+	close(opDone)
+	return gen, loopDone, runCtx, cfg, true
+}
+
+func (e *Engine) startWithLifecycleLock(ctx context.Context, params StartParams) error {
+	e.mu.Lock()
+	alreadyRunning := e.running
+	e.mu.Unlock()
+	if alreadyRunning {
+		return nil
+	}
+	if err := e.applyStartParams(params); err != nil {
+		return err
+	}
+	gwURL, tok, wName, chosen, err := e.prepareBootStart(ctx)
 	if err != nil {
 		return err
 	}
-
-	ctx, cancel := context.WithCancel(context.Background())
+	runCtx, cancel := context.WithCancel(context.Background())
 	loopDone := make(chan struct{})
 	e.mu.Lock()
 	e.runGen++
 	gen := e.runGen
 	e.loopDone = loopDone
-	e.runCtx = ctx
+	e.runCtx = runCtx
 	e.cancelRun = cancel
-	e.activeGPUs = chosen
+	e.sup.activeGPUs = chosen
 	e.running = true
 	e.soloStatus = SoloStatusIdle
 	e.soloModelID = ""
 	e.status = "STARTING"
+	cfg := e.buildPersistedConfigLocked()
 	e.mu.Unlock()
 
-	e.persistConfig()
+	if saveErr := e.saveConfigSync(cfg); saveErr != nil {
+		e.logger.Warn("worker_config_write_failed", "error", saveErr.Error())
+	}
 	e.notifyObservers()
-	go e.workerLoop(ctx, gen, loopDone, gwURL, tok, wName, chosen)
+	go e.workerLoop(runCtx, gen, loopDone, gwURL, tok, wName, chosen)
 	return nil
 }
 
 func (e *Engine) validatePreStartTokenAndGateway() (string, string, bool, error) {
 	e.mu.Lock()
-	if e.workerToken == "" {
+	if e.workerToken.IsZero() {
 		msg := "enter your Marketplace Worker Token (wk_...) before starting"
 		e.lastError = msg
 		e.mu.Unlock()
 		e.notifyObservers()
 		return "", "", false, derr.New(derr.CodeValidation, 400, msg, nil)
 	}
-	gwURL := e.gatewayURL
-	tok := e.workerToken
+	gwURL := string(e.gatewayURL)
+	tok := string(e.workerToken)
 	hasDetected := len(e.detectedGPUs) > 0
 	e.mu.Unlock()
 	return gwURL, tok, hasDetected, nil
 }
 
 func (e *Engine) applyStartParams(p StartParams) error {
-	parsedMode, parsedModels, hasModelSel, err := e.validateStartModelAndSchedule(p)
+	parsedMode, parsedModels, hasModelSel, parsedBackends, err := e.validateStartParams(p)
 	if err != nil {
 		e.setLastError(err.Error())
 		return err
@@ -621,7 +719,7 @@ func (e *Engine) applyStartParams(p StartParams) error {
 
 	e.mu.Lock()
 	e.applyStartIdentityFieldsLocked(p, normGW)
-	e.applyStartRoutingAndScheduleLocked(p, parsedMode, parsedModels, hasModelSel)
+	e.applyStartRoutingAndScheduleLocked(p, parsedMode, parsedModels, hasModelSel, parsedBackends)
 	syncBackends := p.EnabledBackendsSet || len(p.EnabledBackends) > 0
 	e.mu.Unlock()
 	if syncBackends {
@@ -633,36 +731,48 @@ func (e *Engine) applyStartParams(p StartParams) error {
 func (e *Engine) applyStartRoutingAndScheduleLocked(
 	p StartParams,
 	parsedMode nodecore.ModelSelectionMode,
-	parsedModels []string,
+	parsedModels []nodecore.ModelID,
 	hasModelSel bool,
+	parsedBackends []nodecore.EngineBackend,
 ) {
 	if sched, err := nodecore.ParseIdleMode(p.ScheduleMode); err == nil && strings.TrimSpace(p.ScheduleMode) != "" {
-		e.scheduleMode = string(sched)
-		e.scheduleConfigured = true
+		e.sched.scheduleMode = sched
+		e.sched.scheduleConfigured = true
 	}
 	if p.IdleThresholdSec > 0 {
-		e.idleThresholdSec = ClampIdleThreshold(p.IdleThresholdSec)
+		e.sched.idleThresholdSec = ClampIdleThreshold(p.IdleThresholdSec)
 	}
 	if hasModelSel {
-		e.modelMode = string(parsedMode)
+		e.modelMode = parsedMode
 		if parsedMode == nodecore.ModelModeMulti || len(parsedModels) > 0 {
 			e.selectedModels = parsedModels
 		}
 	}
 	if p.EnabledBackendsSet || len(p.EnabledBackends) > 0 {
 		e.enabledBackendsSet = true
-		e.enabledBackends = NormalizeBackendList(p.EnabledBackends)
+		e.enabledBackends = parsedBackends
 	}
 }
 
-func (e *Engine) validateStartModelAndSchedule(p StartParams) (nodecore.ModelSelectionMode, []string, bool, error) {
+func (e *Engine) validateStartParams(p StartParams) (nodecore.ModelSelectionMode, []nodecore.ModelID, bool, []nodecore.EngineBackend, error) {
 	if strings.TrimSpace(p.ScheduleMode) != "" {
 		if _, err := nodecore.ParseIdleMode(p.ScheduleMode); err != nil {
-			return "", nil, false, err
+			return "", nil, false, nil, err
+		}
+	}
+	var parsedBackends []nodecore.EngineBackend
+	if p.EnabledBackendsSet || len(p.EnabledBackends) > 0 {
+		normBackends, err := NormalizeBackendList(p.EnabledBackends)
+		if err != nil {
+			return "", nil, false, nil, err
+		}
+		parsedBackends = make([]nodecore.EngineBackend, len(normBackends))
+		for i, b := range normBackends {
+			parsedBackends[i] = nodecore.EngineBackend(b)
 		}
 	}
 	if !p.ModelSelectionSet && strings.TrimSpace(p.ModelMode) == "" {
-		return "", nil, false, nil
+		return "", nil, false, parsedBackends, nil
 	}
 	modeRaw := p.ModelMode
 	if strings.TrimSpace(modeRaw) == "" {
@@ -670,23 +780,23 @@ func (e *Engine) validateStartModelAndSchedule(p StartParams) (nodecore.ModelSel
 	}
 	normMode, normModels, err := nodecore.ParseModelSelection(modeRaw, p.SelectedModels)
 	if err != nil {
-		return "", nil, false, err
+		return "", nil, false, nil, err
 	}
-	return normMode, normModels, true, nil
+	return normMode, nodecore.ParseModelIDList(normModels), true, parsedBackends, nil
 }
 
 func (e *Engine) applyStartIdentityFieldsLocked(p StartParams, normGW string) {
 	if normGW != "" {
-		if normGW != e.gatewayURL {
+		if nodecore.GatewayURL(normGW) != e.gatewayURL {
 			e.gatewayPinned = true
 		}
-		e.gatewayURL = normGW
+		e.gatewayURL = nodecore.GatewayURL(normGW)
 	}
 	if nextTok := strings.TrimSpace(p.WorkerToken); nextTok != "" {
-		if nextTok != e.workerToken {
+		if nodecore.WorkerToken(nextTok) != e.workerToken {
 			e.accountEmail = ""
 		}
-		e.workerToken = nextTok
+		e.workerToken = nodecore.WorkerToken(nextTok)
 	}
 	if strings.TrimSpace(p.WorkerName) != "" {
 		e.workerName = strings.TrimSpace(p.WorkerName)
@@ -698,7 +808,7 @@ func (e *Engine) applyStartIdentityFieldsLocked(p StartParams, normGW string) {
 
 func (e *Engine) prepareLaunchState() ([]protocol.GpuInfo, string, error) {
 	e.mu.Lock()
-	if strings.TrimSpace(e.machineID) == "" {
+	if e.machineID.IsZero() {
 		msg := "HardwareProbeError: unable to determine deterministic machine fingerprint"
 		e.status = StatusProbeError
 		e.lastError = msg
@@ -713,7 +823,7 @@ func (e *Engine) prepareLaunchState() ([]protocol.GpuInfo, string, error) {
 		e.notifyObservers()
 		return nil, "", derr.New(derr.CodeValidation, 400, msg, nil)
 	}
-	chosen := selectMatchingGPUs(e.detectedGPUs, e.selectedIDs)
+	chosen, _ := matchSelectedGPUs(e.detectedGPUs, e.selectedIDs)
 	if len(chosen) == 0 {
 		msg := "none of the selected GPUs were detected on this machine"
 		e.status = StatusProbeError
@@ -723,9 +833,9 @@ func (e *Engine) prepareLaunchState() ([]protocol.GpuInfo, string, error) {
 		return nil, "", derr.New(derr.CodeNoVulkanGPU, 422, msg, nil)
 	}
 
-	e.manualPaused = false
-	e.autoPaused = false
-	e.pauseDraining = false
+	e.sched.manualPaused = false
+	e.sched.autoPaused = false
+	e.sched.pauseDraining = false
 	e.poolID = ""
 	e.poolRole = ""
 	e.meshRole = ""
@@ -748,41 +858,45 @@ func (e *Engine) prepareLaunchState() ([]protocol.GpuInfo, string, error) {
 	return chosen, wName, nil
 }
 
-func selectMatchingGPUs(detected []protocol.GpuInfo, selectedIDs []string) []protocol.GpuInfo {
-	var chosen []protocol.GpuInfo
+func matchSelectedGPUs(detected []protocol.GpuInfo, selectedIDs []string) ([]protocol.GpuInfo, []string) {
+	var gpus []protocol.GpuInfo
+	var ids []string
 	for _, id := range selectedIDs {
 		for _, d := range detected {
 			if strings.EqualFold(d.DeviceID, id) {
-				chosen = append(chosen, d)
+				gpus = append(gpus, d)
+				ids = append(ids, d.DeviceID)
 				break
 			}
 		}
 	}
-	return chosen
+	return gpus, ids
 }
 
 func (e *Engine) Stop(reasonLog string) {
 	e.lifecycleMu.Lock()
-	defer e.lifecycleMu.Unlock()
-
 	e.mu.Lock()
+	bootCancel := e.bootCancel
+	var waitStart chan struct{}
+	if e.startInFlight {
+		waitStart = e.lifecycleOpDone
+	}
+	e.bootCancel = nil
+	e.lifecycleOpDone = nil
+	e.startInFlight = false
 	e.runGen++
 	loopDone := e.loopDone
 	e.loopDone = nil
 	cancel, drainCancel, soloCancel, meshPeerCancel, ts, wasRunning := e.detachActiveRunLocked()
 	e.resetStoppedFieldsLocked()
 	e.mu.Unlock()
+	e.lifecycleMu.Unlock()
 
-	cancelIfNonNil(cancel)
-	cancelIfNonNil(drainCancel)
-	cancelIfNonNil(soloCancel)
-	cancelIfNonNil(meshPeerCancel)
-	if ts != nil {
-		ts.closeAll()
+	cancelIfNonNil(bootCancel)
+	if waitStart != nil {
+		<-waitStart
 	}
-	e.stopMeshPeerModel("engine_stop")
-	e.stopSoloEngine("engine_stop")
-	e.stopLocalRPCServer()
+	e.cleanupStoppedRun(cancel, drainCancel, soloCancel, meshPeerCancel, ts, "engine_stop")
 	if loopDone != nil {
 		<-loopDone
 	}
@@ -807,6 +921,18 @@ func (e *Engine) abortLoopFromWorker(gen uint64, lastErr, reasonLog string) {
 	e.resetStoppedFieldsLocked()
 	e.mu.Unlock()
 
+	e.cleanupStoppedRun(cancel, drainCancel, soloCancel, meshPeerCancel, ts, "loop_abort")
+	e.notifyObservers()
+	if wasRunning && reasonLog != "" {
+		e.addLog("%s", reasonLog)
+	}
+}
+
+func (e *Engine) cleanupStoppedRun(
+	cancel, drainCancel, soloCancel, meshPeerCancel context.CancelFunc,
+	ts *tunnelStreams,
+	reason string,
+) {
 	cancelIfNonNil(cancel)
 	cancelIfNonNil(drainCancel)
 	cancelIfNonNil(soloCancel)
@@ -814,36 +940,33 @@ func (e *Engine) abortLoopFromWorker(gen uint64, lastErr, reasonLog string) {
 	if ts != nil {
 		ts.closeAll()
 	}
-	e.stopMeshPeerModel("loop_abort")
-	e.stopSoloEngine("loop_abort")
+	e.stopMeshPeerModel(reason)
+	e.stopSoloEngine(reason)
 	e.stopLocalRPCServer()
-	e.notifyObservers()
-	if wasRunning && reasonLog != "" {
-		e.addLog("%s", reasonLog)
-	}
 }
 
 func (e *Engine) detachActiveRunLocked() (context.CancelFunc, context.CancelFunc, context.CancelFunc, context.CancelFunc, *tunnelStreams, bool) {
 	cancel := e.cancelRun
-	drainCancel := e.drainCancel
-	soloCancel := e.soloCancel
-	meshPeerCancel := e.meshPeerCancel
-	ts := e.activeStreams
+	drainCancel := e.sched.drainCancel
+	soloCancel := e.sup.soloCancel
+	meshPeerCancel := e.sup.meshPeerCancel
+	ts := e.tunnelCoord.activeStreams
 	wasRunning := e.running
 	e.runCtx = nil
 	e.cancelRun = nil
-	e.drainCancel = nil
-	e.soloCancel = nil
-	e.meshPeerCancel = nil
-	e.rpcGen++
-	e.soloGen++
-	e.meshPeerGen++
-	e.drainGen++
-	e.activeSendJSON = nil
-	e.activeStreams = nil
+	e.sched.drainCancel = nil
+	e.sup.soloCancel = nil
+	e.sup.meshPeerCancel = nil
+	e.sup.rpcGen++
+	e.sup.soloGen++
+	e.sup.meshPeerGen++
+	e.sched.drainGen++
+	e.tunnelCoord.activeSendJSON = nil
+	e.tunnelCoord.activeStreams = nil
 	e.runtimeDir = ""
-	e.localPort = 0
-	e.activeGPUs = nil
+	e.sup.localPort = 0
+	e.sup.reservedRPCPort = 0
+	e.sup.activeGPUs = nil
 	return cancel, drainCancel, soloCancel, meshPeerCancel, ts, wasRunning
 }
 
@@ -860,9 +983,9 @@ func (e *Engine) Shutdown() {
 
 func (e *Engine) resetStoppedFieldsLocked() {
 	e.running = false
-	e.manualPaused = false
-	e.autoPaused = false
-	e.pauseDraining = false
+	e.sched.manualPaused = false
+	e.sched.autoPaused = false
+	e.sched.pauseDraining = false
 	e.status = "STOPPED"
 	e.advanceSessionStateLocked(nodecore.WorkerClosed)
 	e.poolID = ""
@@ -887,7 +1010,7 @@ func (e *Engine) resetWorkerStatusAfterSoloLocked() {
 	if !e.running {
 		return
 	}
-	if e.pauseDraining {
+	if e.sched.pauseDraining {
 		e.status = StatusPauseDraining
 		return
 	}
@@ -895,7 +1018,7 @@ func (e *Engine) resetWorkerStatusAfterSoloLocked() {
 		e.status = "PAUSED"
 		return
 	}
-	if e.activeSendJSON != nil {
+	if e.tunnelCoord.activeSendJSON != nil {
 		e.status = "CONNECTED"
 		return
 	}

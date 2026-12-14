@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mathmach/gpu-grid-worker/pkg/application/worker"
+	"github.com/mathmach/gpu-grid-worker/pkg/domain/nodecore"
 	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/cas"
 	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/hardware"
 	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/observability"
@@ -25,47 +26,37 @@ import (
 
 func main() {
 	attachParentConsoleIfNeeded(os.Args[1:])
-	bootCfg, err := workerconfig.LoadWorkerConfig(os.Args[1:])
+	logger := observability.NewJSONLogger(os.Stderr)
+	bootCfg, healthcheck, err := loadBootConfig(os.Args[1:])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Invalid CLI flags: %v\n", err)
+		logger.Error("worker_invalid_cli_flags", "error", err.Error())
 		os.Exit(2)
 	}
-
-	hwInspector := hardware.NewVulkanInspector()
-	runtimeFS := cas.NewRuntimeFS()
+	if healthcheck {
+		os.Exit(runHealthcheckMode(bootCfg.ControlAddr))
+	}
 	if bootCfg.ListDevices {
-		os.Exit(runListDevicesMode(bootCfg, hwInspector, runtimeFS))
+		os.Exit(runListDevicesMode(bootCfg, hardware.NewVulkanInspector(), cas.NewRuntimeFS(), logger))
 	}
 
-	logger := observability.NewJSONLogger(os.Stderr)
-	eng := buildWorkerEngine(bootCfg, hwInspector, runtimeFS, logger)
-	ln := acquireSingletonControlListener(bootCfg)
+	eng := buildWorkerEngine(bootCfg, hardware.NewVulkanInspector(), cas.NewRuntimeFS(), logger)
+	ln, releaseLock := acquireSingletonControlListener(bootCfg, logger)
+	defer releaseLock()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	focusCh := make(chan struct{}, 2)
-	srv := &http.Server{
-		Handler:           workerhttp.NewHandler(eng, focusCh, logger),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       60 * time.Second,
-		MaxHeaderBytes:    1 << 20,
-	}
+	srv := &http.Server{Handler: workerhttp.NewHandler(eng, focusCh, logger), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 1 << 20}
 	shutdownDone := make(chan struct{})
 	go shutdownOnCancel(ctx, eng, srv, logger, shutdownDone)
-	printBanner(eng.MachineID(), bootCfg.ControlAddr)
+	logger.Info("worker_daemon_started", "os", runtime.GOOS, "arch", runtime.GOARCH, "machine_id", eng.MachineID(), "ipc_url", "http://"+bootCfg.ControlAddr+"/api/ping")
 	go runInitialScanAndAutoStart(ctx, eng, bootCfg.AutoStart, logger)
 
 	if !bootCfg.Headless && !bootCfg.NoBrowser && bootCfg.HasDesktopDisplay {
-		go serveControlHTTP(srv, ln)
+		go serveControlHTTP(srv, ln, stop, logger)
 		workergui.RunDesktopGUI(ctx, eng, focusCh)
-		stop()
-		<-shutdownDone
-		return
-	}
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		fmt.Fprintf(os.Stderr, "Worker singleton IPC server error: %v\n", err)
+	} else if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Error("worker_ipc_server_failed", "error", err.Error())
 		stop()
 		<-shutdownDone
 		os.Exit(1)
@@ -74,24 +65,67 @@ func main() {
 	<-shutdownDone
 }
 
-func runListDevicesMode(bootCfg workerconfig.WorkerConfig, hw worker.HardwareInspector, runtimeFS worker.RuntimeFS) int {
+func loadBootConfig(args []string) (workerconfig.WorkerConfig, bool, error) {
+	filtered, healthcheck := make([]string, 0, len(args)), false
+	for _, arg := range args {
+		switch clean := strings.TrimSpace(arg); clean {
+		case "--healthcheck", "-healthcheck", "--healthcheck=true", "-healthcheck=true":
+			healthcheck = true
+		case "--healthcheck=false", "-healthcheck=false":
+			healthcheck = false
+		default:
+			if strings.HasPrefix(clean, "--healthcheck=") || strings.HasPrefix(clean, "-healthcheck=") {
+				return workerconfig.WorkerConfig{}, false, fmt.Errorf("invalid --healthcheck value %q", arg)
+			}
+			filtered = append(filtered, arg)
+		}
+	}
+	cfg, err := workerconfig.LoadWorkerConfig(filtered)
+	return cfg, healthcheck, err
+}
+
+func runHealthcheckMode(controlAddr string) int {
+	target := strings.TrimSpace(controlAddr)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+target+"/api/ping", nil)
+	if target == "" || err != nil {
+		return 1
+	}
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK {
+		return 0
+	}
+	return 1
+}
+
+func runListDevicesMode(bootCfg workerconfig.WorkerConfig, hw worker.HardwareInspector, runtimeFS RuntimeHostFS, logger *slog.Logger) int {
+	releaseLock, lockErr := acquireDataDirLock(bootCfg.DataDir)
+	if lockErr != nil {
+		logger.Error("worker_datadir_lock_failed", "data_dir", bootCfg.DataDir, "error", lockErr.Error())
+		return 1
+	}
+	defer releaseLock()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-
-	runtimeDir := runtimeFS.FindExistingRuntime(bootCfg.DataDir, llamaBinaryName())
+	runtimeDir := runtimeFS.FindExistingRuntime(bootCfg.DataDir, nodecore.LlamaServerBinaryName(runtime.GOOS))
 	if runtimeDir == "" {
-		eng := buildWorkerEngine(bootCfg, hw, runtimeFS, observability.NewJSONLogger(os.Stderr))
+		eng := buildWorkerEngine(bootCfg, hw, runtimeFS, logger)
 		eng.RefreshNetworkBootstrap(ctx)
-		var err error
-		runtimeDir, err = eng.EnsureRuntime(ctx, eng.Snapshot().GatewayURL)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Failed to prepare Vulkan runtime: %v\n", err)
+		var rErr error
+		if runtimeDir, rErr = eng.EnsureRuntime(ctx, eng.Snapshot().GatewayURL); rErr != nil {
+			logger.Error("worker_runtime_prepare_failed", "error", rErr.Error())
 			return 1
 		}
 	}
 	devices, err := hw.ProbeGPUs(ctx, runtimeDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "HardwareProbeError: %v\n", err)
+		logger.Error("worker_hardware_probe_failed", "error", err.Error())
 		return 1
 	}
 	for _, dev := range devices {
@@ -100,24 +134,25 @@ func runListDevicesMode(bootCfg workerconfig.WorkerConfig, hw worker.HardwareIns
 	return 0
 }
 
-func llamaBinaryName() string {
-	if runtime.GOOS == "windows" {
-		return "llama-server.exe"
-	}
-	return "llama-server"
-}
-
-func acquireSingletonControlListener(cfg workerconfig.WorkerConfig) net.Listener {
+func acquireSingletonControlListener(cfg workerconfig.WorkerConfig, logger *slog.Logger) (net.Listener, func()) {
 	if running, pid := workerhttp.CheckAlreadyRunning(cfg.ControlAddr); running {
-		fmt.Fprintf(os.Stderr, "ERROR: GPU Grid Worker is already running on this machine (PID %d). Only 1 Worker per physical host is allowed.\n", pid)
+		logger.Error("worker_already_running", "pid", pid, "control_addr", cfg.ControlAddr)
+		os.Exit(1)
+	}
+	releaseLock, lockErr := acquireDataDirLock(cfg.DataDir)
+	if lockErr != nil {
+		workerhttp.CheckAlreadyRunning(cfg.ControlAddr)
+		logger.Error("worker_datadir_lock_failed", "data_dir", cfg.DataDir, "error", lockErr.Error())
 		os.Exit(1)
 	}
 	ln, err := net.Listen("tcp", cfg.ControlAddr)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "ERROR: Failed to bind Worker singleton lock on %s (%v). Only 1 Worker per physical host is allowed.\n", cfg.ControlAddr, err)
+		releaseLock()
+		workerhttp.CheckAlreadyRunning(cfg.ControlAddr)
+		logger.Error("worker_singleton_listen_failed", "control_addr", cfg.ControlAddr, "error", err.Error())
 		os.Exit(1)
 	}
-	return ln
+	return ln, releaseLock
 }
 
 func shutdownOnCancel(ctx context.Context, eng *worker.Engine, srv *http.Server, logger *slog.Logger, done chan<- struct{}) {
@@ -129,17 +164,10 @@ func shutdownOnCancel(ctx context.Context, eng *worker.Engine, srv *http.Server,
 	}
 }
 
-func printBanner(machineID, controlAddr string) {
-	fmt.Printf("GPU Grid Worker (%s/%s) | MachineID: %s | IPC: http://%s/api/ping\n", runtime.GOOS, runtime.GOARCH, machineID, controlAddr)
-}
-
 func runInitialScanAndAutoStart(ctx context.Context, eng *worker.Engine, autoStart bool, logger *slog.Logger) {
-	if ctx.Err() != nil {
-		return
-	}
 	eng.RefreshNetworkBootstrap(ctx)
 	snap := eng.Snapshot()
-	if !autoStart && !snap.HasWorkerToken && eng.ResolveExistingRuntimeDir() == "" {
+	if ctx.Err() != nil || (!autoStart && !snap.HasWorkerToken && eng.ResolveExistingRuntimeDir() == "") {
 		return
 	}
 	if err := eng.ScanGPUs(ctx, snap.GatewayURL); err != nil {
@@ -151,16 +179,16 @@ func runInitialScanAndAutoStart(ctx context.Context, eng *worker.Engine, autoSta
 	if ctx.Err() != nil || !autoStart {
 		return
 	}
-	postSnap := eng.Snapshot()
-	if !postSnap.Running && strings.TrimSpace(postSnap.WorkerToken) != "" {
+	if post := eng.Snapshot(); !post.Running && strings.TrimSpace(post.WorkerToken) != "" {
 		if err := eng.Start(worker.StartParams{}); err != nil {
 			logger.Warn("worker_autostart_failed", "error", err.Error())
 		}
 	}
 }
 
-func serveControlHTTP(srv *http.Server, ln net.Listener) {
+func serveControlHTTP(srv *http.Server, ln net.Listener, stop context.CancelFunc, logger *slog.Logger) {
 	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		fmt.Fprintf(os.Stderr, "Worker singleton IPC server error: %v\n", err)
+		logger.Error("worker_ipc_server_failed", "error", err.Error())
+		stop()
 	}
 }

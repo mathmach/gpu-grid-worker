@@ -37,14 +37,14 @@ type BootConfig struct {
 }
 
 type SoloEngineSpec struct {
-	PoolID         string
-	ExecutionMode  string
-	ModelID        string
+	PoolID         nodecore.PoolID
+	ExecutionMode  nodecore.PoolMode
+	ModelID        nodecore.ModelID
 	ModelPath      string
-	ModelSHA256    string
-	ModelFormat    string
-	Task           string
-	TargetBackend  string
+	ModelSHA256    nodecore.SHA256Digest
+	ModelFormat    nodecore.ModelFormat
+	Task           nodecore.ModelTask
+	TargetBackend  nodecore.EngineBackend
 	RuntimeDir     string
 	ListenPort     int
 	ContextLength  int
@@ -67,18 +67,34 @@ type IdleDetector interface {
 	UserIdleSeconds() int
 }
 
-type RunningRPCProcess interface {
-	Stop()
-	Done() <-chan struct{}
+type RunningRPCProcess = nodecore.RunningProcess
+
+type BoundProcess interface {
+	RunningRPCProcess
+	BoundPort() int
+}
+
+type SoloPoolProcess interface {
+	BoundProcess
+	MarkBootOutcome(success bool)
 }
 
 type RPCSupervisor interface {
 	SpawnRPC(ctx context.Context, runtimeDir, cacheDir string, gpus []protocol.GpuInfo, port int) (RunningRPCProcess, error)
 }
 
+type BoundRPCSupervisor interface {
+	SpawnBoundRPC(ctx context.Context, runtimeDir, cacheDir string, gpus []protocol.GpuInfo, port int) (BoundProcess, error)
+}
+
 type SoloSupervisor interface {
 	SupportedBackends(runtimeDir string) []string
 	SpawnSolo(ctx context.Context, spec SoloEngineSpec) (RunningRPCProcess, error)
+}
+
+type PoolSoloSupervisor interface {
+	SupportedBackends(runtimeDir string) []string
+	SpawnSoloPool(ctx context.Context, spec SoloEngineSpec) (SoloPoolProcess, error)
 }
 
 type DynamicBackendFilter interface {
@@ -92,8 +108,18 @@ type TunnelSocket interface {
 	Close() error
 }
 
+type TunnelKeepalive interface {
+	SendPing(payload []byte, timeout time.Duration) error
+	SetReadDeadline(t time.Time) error
+	EnablePongDeadlineRefresh(readTimeout time.Duration) error
+}
+
 type TunnelDialer interface {
 	Dial(ctx context.Context, wsURL string) (TunnelSocket, error)
+}
+
+type KeepaliveTunnelDialer interface {
+	DialKeepalive(ctx context.Context, wsURL string) (TunnelSocket, TunnelKeepalive, error)
 }
 
 type ArchiveVerifier interface {
@@ -141,12 +167,15 @@ type BrowserLauncher interface {
 	OpenExternalURL(targetURL string) error
 }
 
+type HostInfoPort interface {
+	DefaultHostInfo() (hostname string, pid int)
+}
+
 type RuntimeFS interface {
 	FindExistingRuntime(dataDir, binaryName string) string
 	PrepareStagingDir(dataDir string) (string, error)
 	ActivateStagedRuntime(stagingDir, targetDir, binaryName string) error
 	RemovePath(path string) error
-	DefaultHostInfo() (hostname string, pid int)
 }
 
 type LoopbackTransport interface {
@@ -156,24 +185,29 @@ type LoopbackTransport interface {
 }
 
 type Dependencies struct {
-	Boot           BootConfig
-	Hardware       HardwareInspector
-	Idle           IdleDetector
-	RPC            RPCSupervisor
-	Solo           SoloSupervisor
-	Tunnel         TunnelDialer
-	Archive        ArchiveVerifier
-	ModelCache     ModelCacheVerifier
-	CacheInventory ModelCacheInventoryPort
-	ConfigStore    ConfigStore
-	GatewayClient  GatewayClient
-	Portal         WorkerPortalPort
-	Bootstrap      NetworkBootstrapPort
-	Browser        BrowserLauncher
-	RuntimeFS      RuntimeFS
-	Loopback       LoopbackTransport
-	LoopbackRelay  LoopbackRelayPort
-	Logger         *slog.Logger
+	Boot            BootConfig
+	Hardware        HardwareInspector
+	Idle            IdleDetector
+	RPC             RPCSupervisor
+	BoundRPC        BoundRPCSupervisor
+	Solo            SoloSupervisor
+	SoloPool        PoolSoloSupervisor
+	BackendFilter   DynamicBackendFilter
+	Tunnel          TunnelDialer
+	TunnelKeepalive KeepaliveTunnelDialer
+	Archive         ArchiveVerifier
+	ModelCache      ModelCacheVerifier
+	CacheInventory  ModelCacheInventoryPort
+	ConfigStore     ConfigStore
+	GatewayClient   GatewayClient
+	Portal          WorkerPortalPort
+	Bootstrap       NetworkBootstrapPort
+	Browser         BrowserLauncher
+	RuntimeFS       RuntimeFS
+	HostInfo        HostInfoPort
+	Loopback        LoopbackTransport
+	LoopbackRelay   LoopbackRelayPort
+	Logger          *slog.Logger
 }
 
 type noopIdleDetector struct{}

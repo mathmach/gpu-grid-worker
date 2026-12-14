@@ -1,9 +1,11 @@
 package workerhttp
 
 import (
+	"cmp"
 	"fmt"
 	"html"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/derr"
@@ -30,12 +32,12 @@ func (h *Handler) handleBrowserAuthCallback(rw http.ResponseWriter, req *http.Re
 		return
 	}
 
-	lang := h.eng.Snapshot().Language
+	lang := cmp.Or(h.eng.Snapshot().Language, workeri18n.ResolveLang(req))
 	code := strings.TrimSpace(req.URL.Query().Get("code"))
 	state := strings.TrimSpace(req.URL.Query().Get("state"))
 	snap, err := h.eng.CompleteBrowserLogin(req.Context(), code, state)
 	if err != nil {
-		status, msg := localizeAuthCallbackError(err, lang)
+		status, _, msg := workeri18n.LocalizeError(err, lang)
 		writeCallbackHTML(rw, h.logger, status, buildAuthCallbackErrorHTML(lang, msg))
 		return
 	}
@@ -46,7 +48,7 @@ func (h *Handler) handleBrowserAuthCallback(rw http.ResponseWriter, req *http.Re
 		default:
 		}
 	}
-	writeCallbackHTML(rw, h.logger, http.StatusOK, buildAuthCallbackSuccessHTML(snap.Language, snap.AccountEmail, snap.GatewayURL))
+	writeCallbackHTML(rw, h.logger, http.StatusOK, buildAuthCallbackSuccessHTML(cmp.Or(snap.Language, lang), snap.AccountEmail, snap.GatewayURL))
 }
 
 func validateCallbackNavigationHeaders(req *http.Request) string {
@@ -61,30 +63,11 @@ func validateCallbackNavigationHeaders(req *http.Request) string {
 	return ""
 }
 
-var callbackErrorPT = map[string]string{
-	"missing authorization code or state":                "Código de autorização ou estado OAuth ausente.",
-	"browser login session expired or not started":       "Sessão de login no navegador expirada ou não iniciada.",
-	"invalid OAuth state parameter":                      "Parâmetro de estado OAuth inválido.",
-	"stop the worker before changing the linked account": "Pare o Worker antes de trocar a conta vinculada.",
-	"worker portal port is not configured":               "A porta de autenticação com o Gateway não está configurada.",
-}
-
-func localizeAuthCallbackError(err error, lang string) (int, string) {
-	status, _, msg := workeri18n.LocalizeError(err, lang)
-	if lang != "pt-BR" {
-		return status, msg
-	}
-	if appErr, ok := derr.AsAppError(err); ok {
-		if mapped, found := callbackErrorPT[strings.TrimSpace(appErr.Message)]; found {
-			return status, mapped
-		}
-	}
-	return status, msg
-}
-
 func writeCallbackHTML(rw http.ResponseWriter, logger interface{ Debug(string, ...any) }, status int, doc string) {
 	rw.Header().Set("Content-Type", "text/html; charset=utf-8")
 	rw.Header().Set("Cache-Control", "no-store")
+	rw.Header().Set("Referrer-Policy", "no-referrer")
+	rw.Header().Set("X-Content-Type-Options", "nosniff")
 	rw.Header().Set("X-Frame-Options", "DENY")
 	rw.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
 	rw.WriteHeader(status)
@@ -93,13 +76,29 @@ func writeCallbackHTML(rw http.ResponseWriter, logger interface{ Debug(string, .
 	}
 }
 
+func buildCallbackDashboardHref(gatewayURL string) string {
+	raw := strings.TrimRight(strings.TrimSpace(gatewayURL), "/")
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || strings.TrimSpace(u.Host) == "" {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	return html.EscapeString(raw + "/?tab=dashboard")
+}
+
 func buildAuthCallbackSuccessHTML(lang, email, gatewayURL string) string {
 	safeEmail := html.EscapeString(strings.TrimSpace(email))
-	dashHref := html.EscapeString(strings.TrimRight(strings.TrimSpace(gatewayURL), "/") + "/?tab=dashboard")
+	dashHref := buildCallbackDashboardHref(gatewayURL)
 	if lang == "pt-BR" {
 		return renderCallbackCardHTML(
 			"pt-BR",
-			"GPU Grid Worker · Autenticado",
+			"GPU Grid Worker - Autenticado",
 			"#22c55e",
 			"Worker autenticado",
 			fmt.Sprintf("A conta <strong>%s</strong> foi vinculada ao seu GPU Grid Worker. Você já pode fechar esta aba e voltar para o aplicativo.", safeEmail),
@@ -109,7 +108,7 @@ func buildAuthCallbackSuccessHTML(lang, email, gatewayURL string) string {
 	}
 	return renderCallbackCardHTML(
 		"en",
-		"GPU Grid Worker · Authenticated",
+		"GPU Grid Worker - Authenticated",
 		"#22c55e",
 		"Worker authenticated",
 		fmt.Sprintf("Account <strong>%s</strong> is now linked to your GPU Grid Worker. Return to the desktop app to start sharing your GPU.", safeEmail),
@@ -123,7 +122,7 @@ func buildAuthCallbackErrorHTML(lang, errMsg string) string {
 	if lang == "pt-BR" {
 		return renderCallbackCardHTML(
 			"pt-BR",
-			"Falha na Autenticação · GPU Grid Worker",
+			"Falha na Autenticação - GPU Grid Worker",
 			"#ef4444",
 			"Não foi possível concluir a vinculação",
 			safeMsg+" Volte ao aplicativo GPU Grid Worker e clique novamente em Entrar com o Navegador.",
@@ -133,7 +132,7 @@ func buildAuthCallbackErrorHTML(lang, errMsg string) string {
 	}
 	return renderCallbackCardHTML(
 		"en",
-		"Authentication Failed · GPU Grid Worker",
+		"Authentication Failed - GPU Grid Worker",
 		"#ef4444",
 		"Could not complete Worker linking",
 		safeMsg+" Return to the GPU Grid Worker desktop app and click Sign In with Browser again.",
@@ -149,7 +148,7 @@ func renderCallbackCardHTML(lang, pageTitle, accentHex, heading, bodyHTML, btnHr
 	}
 	actionHTML := ""
 	if btnHref != "" && btnLabel != "" {
-		actionHTML = fmt.Sprintf(`<a class="btn" href="%s">%s</a>`, btnHref, html.EscapeString(btnLabel))
+		actionHTML = fmt.Sprintf(`<a class="btn" href="%s" rel="noreferrer noopener">%s</a>`, btnHref, html.EscapeString(btnLabel))
 	}
 	return fmt.Sprintf(`<!doctype html>
 <html lang="%s">

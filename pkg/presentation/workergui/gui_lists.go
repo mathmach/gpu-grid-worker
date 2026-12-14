@@ -113,13 +113,17 @@ func (g *guiController) populateGPUCheckboxes(running bool, gpus []protocol.GpuI
 
 func (g *guiController) onGPUCheckToggled() {
 	g.synced.gpusDirty = true
+	g.synced.gpuEditGen++
+	editGen := g.synced.gpuEditGen
 	ids := g.readCheckedGPUs()
 	go func() {
 		g.eng.UpdateSelectedGPUs(ids)
 		g.postUI(func() {
-			snap := g.eng.Snapshot()
-			g.commitGPUBaseline(snap.SelectedIDs)
-			g.lastCfgSig = BuildExternalConfigSig(snap)
+			if g.synced.gpuEditGen == editGen {
+				snap := g.eng.Snapshot()
+				g.commitGPUBaseline(snap.SelectedIDs)
+				g.lastCfgSig = BuildExternalConfigSig(snap)
+			}
 			g.syncUI()
 		}, false)
 	}()
@@ -157,6 +161,7 @@ func (g *guiController) syncModelList(s worker.StatusSnapshot, checkedVRAM int) 
 
 func (g *guiController) onModelCheckToggled(modelID string, cb *TCheckbuttonWidget) {
 	g.synced.modelsDirty = true
+	g.synced.modelEditGen++
 	if cb.Variable() == "1" {
 		g.selectedModels[modelID] = true
 	} else {
@@ -192,7 +197,7 @@ func (g *guiController) syncKPIsAndLogs(s worker.StatusSnapshot) {
 
 	newTitle := LabelsFor(g.lang).WindowTitle
 	if s.Running {
-		newTitle = fmt.Sprintf("GPU Grid Worker — %s | %s", stTxt, FormatCreditAmount(s.Balance))
+		newTitle = fmt.Sprintf("GPU Grid Worker - %s | %s", stTxt, FormatCreditAmount(s.Balance))
 	}
 	if newTitle != g.lastTitle {
 		g.lastTitle = newTitle
@@ -203,7 +208,7 @@ func (g *guiController) syncKPIsAndLogs(s worker.StatusSnapshot) {
 
 func formatClearingKPI(s worker.StatusSnapshot) string {
 	if s.ClearingPer1M <= 0 {
-		return "—"
+		return "-"
 	}
 	if s.TotalLayers > 0 {
 		return fmt.Sprintf("%.3f Cr/1M · %d/%d", s.ClearingPer1M, s.AssignedLayers, s.TotalLayers)

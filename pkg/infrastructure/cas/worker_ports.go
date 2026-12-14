@@ -343,7 +343,7 @@ func findRuntimeInDataDir(dataDir, binaryName string) string {
 		filepath.Join(trimmed, "runtime-"+runtime.GOOS),
 		filepath.Join(trimmed, "runtimes"),
 	} {
-		if found := searchBinaryRecursive(sub, binaryName); found != "" {
+		if found := FindExecutableRecursive(sub, binaryName); found != "" {
 			return filepath.Dir(found)
 		}
 	}
@@ -377,16 +377,22 @@ func isRegularFile(path string) bool {
 	return err == nil && st.Mode().IsRegular()
 }
 
-func searchBinaryRecursive(root, targetName string) string {
-	if strings.TrimSpace(root) == "" {
+func FindExecutableRecursive(rootDir, targetName string) string {
+	cleanRoot := strings.TrimSpace(rootDir)
+	cleanTarget := strings.TrimSpace(targetName)
+	if cleanRoot == "" || cleanTarget == "" {
 		return ""
 	}
+	direct := filepath.Join(cleanRoot, cleanTarget)
+	if isRegularFile(direct) {
+		return direct
+	}
 	var found string
-	walkErr := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(cleanRoot, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		if d.Name() == targetName {
+		if strings.EqualFold(d.Name(), cleanTarget) {
 			found = p
 			return io.EOF
 		}
@@ -406,7 +412,7 @@ func (LocalRuntimeFS) PrepareStagingDir(dataDir string) (string, error) {
 }
 
 func (LocalRuntimeFS) ActivateStagedRuntime(stagingDir, targetDir, binaryName string) error {
-	if searchBinaryRecursive(stagingDir, binaryName) == "" {
+	if FindExecutableRecursive(stagingDir, binaryName) == "" {
 		if rmErr := os.RemoveAll(stagingDir); rmErr != nil {
 			return rmErr
 		}

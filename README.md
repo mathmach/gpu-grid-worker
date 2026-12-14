@@ -44,7 +44,7 @@ Every line of code that runs on a provider's workstation or server lives in this
 ## Reproducible Build & Verification (`CGO_ENABLED=0`)
 
 ### Prerequisites
-- Go `1.26+` (pure Go; no C/C++ compiler required).
+- Go `1.27.3` (pure Go; no C/C++ compiler required).
 
 ### Build From Source (Windows PowerShell / CMD)
 ```powershell

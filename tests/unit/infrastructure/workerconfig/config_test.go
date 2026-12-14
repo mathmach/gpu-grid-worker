@@ -5,8 +5,26 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/mathmach/gpu-grid-worker/pkg/domain/nodecore"
 	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/workerconfig"
 )
+
+func pureWorkerConfigDeps(env map[string]string) workerconfig.WorkerConfigDeps {
+	return workerconfig.WorkerConfigDeps{
+		LookupEnv: func(key string) (string, bool) {
+			v, ok := env[key]
+			return v, ok
+		},
+		UserCacheDir: func() (string, error) {
+			return "/virtual/cache", nil
+		},
+		ReadBootstrapPayload: func() nodecore.WorkerBootstrapPayload {
+			return nodecore.WorkerBootstrapPayload{}
+		},
+		DetectOSLocale: func() string { return "" },
+		GOOS:           "linux",
+	}
+}
 
 func TestClassifyLocaleTag(t *testing.T) {
 	cases := []struct {
@@ -28,33 +46,35 @@ func TestClassifyLocaleTag(t *testing.T) {
 	}
 }
 
-func TestLoadWorkerConfigHeadlessFlagsAndEnvValidation(t *testing.T) {
-	t.Setenv("GPU_GRID_LANG", "pt_BR.UTF-8")
-	t.Setenv("GPU_GRID_BACKENDS", "")
-	t.Setenv("ENABLED_BACKENDS", "")
-	cfg, err := workerconfig.LoadWorkerConfig([]string{"--headless", "--gateway", "grid.example.com"})
+func TestLoadWorkerConfigWithDepsPureFlagsAndEnvValidation(t *testing.T) {
+	cfgPT, err := workerconfig.LoadWorkerConfigWithDeps(
+		[]string{"--headless", "--gateway", "grid.example.com"},
+		pureWorkerConfigDeps(map[string]string{"GPU_GRID_LANG": "pt_BR.UTF-8"}),
+	)
 	if err != nil {
-		t.Fatalf("LoadWorkerConfig failed: %v", err)
+		t.Fatalf("LoadWorkerConfigWithDeps failed: %v", err)
 	}
-	if !cfg.Headless || cfg.HasDesktopDisplay {
-		t.Fatalf("expected --headless to set Headless=true and HasDesktopDisplay=false: %+v", cfg)
+	if !cfgPT.Headless || cfgPT.HasDesktopDisplay {
+		t.Fatalf("expected --headless to set Headless=true and HasDesktopDisplay=false: %+v", cfgPT)
 	}
-	if cfg.DefaultLanguage != "pt-BR" || cfg.GatewayURL != "https://grid.example.com" {
-		t.Fatalf("unexpected locale or gateway URL: %+v", cfg)
+	if cfgPT.DefaultLanguage != "pt-BR" || cfgPT.GatewayURL != "https://grid.example.com" {
+		t.Fatalf("unexpected locale or gateway URL: %+v", cfgPT)
 	}
 
-	t.Setenv("GPU_GRID_LANG", "fr-FR")
-	cfgEN, err := workerconfig.LoadWorkerConfig(nil)
+	cfgEN, err := workerconfig.LoadWorkerConfigWithDeps(nil, pureWorkerConfigDeps(map[string]string{"GPU_GRID_LANG": "fr-FR"}))
 	if err != nil {
-		t.Fatalf("LoadWorkerConfig default failed: %v", err)
+		t.Fatalf("LoadWorkerConfigWithDeps default failed: %v", err)
 	}
 	if cfgEN.DefaultLanguage != "en" || cfgEN.EnabledBackendsExplicit {
 		t.Fatalf("expected DefaultLanguage=en and EnabledBackendsExplicit=false, got %+v", cfgEN)
 	}
 
-	cfgExplicit, err := workerconfig.LoadWorkerConfig([]string{"--backends", "llama_local,whisper_local", "--idle-sec", "120"})
+	cfgExplicit, err := workerconfig.LoadWorkerConfigWithDeps(
+		[]string{"--backends", "llama_local,whisper_local", "--idle-sec", "120"},
+		pureWorkerConfigDeps(nil),
+	)
 	if err != nil {
-		t.Fatalf("LoadWorkerConfig explicit flags failed: %v", err)
+		t.Fatalf("LoadWorkerConfigWithDeps explicit flags failed: %v", err)
 	}
 	if !cfgExplicit.EnabledBackendsExplicit || len(cfgExplicit.EnabledBackends) != 2 || cfgExplicit.IdleThresholdSec != 120 {
 		t.Fatalf("unexpected explicit worker flags: %+v", cfgExplicit)
@@ -66,8 +86,8 @@ func TestLoadWorkerConfigHeadlessFlagsAndEnvValidation(t *testing.T) {
 		{"--idle-sec", "10"},
 		{"--idle-sec", "7200"},
 	} {
-		if _, wErr := workerconfig.LoadWorkerConfig(badArgs); wErr == nil {
-			t.Fatalf("expected LoadWorkerConfig(%v) to fail", badArgs)
+		if _, wErr := workerconfig.LoadWorkerConfigWithDeps(badArgs, pureWorkerConfigDeps(nil)); wErr == nil {
+			t.Fatalf("expected LoadWorkerConfigWithDeps(%v) to fail", badArgs)
 		}
 	}
 }

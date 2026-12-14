@@ -49,15 +49,15 @@ func NewStandardRegistry(cfg EngineSuiteConfig) *Registry {
 
 	reg := NewRegistry()
 	allowed := buildAllowedBackendSet(cfg.EnabledBackends)
-	registerIfEnabled(reg, allowed, nodecore.BackendLlamaLocal, newLlamaLocalFactory(cfg.LlamaServerPath, cfg.LDLibraryPath).withBootBreaker(breaker).withBaseEnv(cfg.BaseEnv))
-	registerIfEnabled(reg, allowed, nodecore.BackendLlamaRPC, newLlamaRPCFactory(cfg.LlamaServerPath, cfg.LDLibraryPath).withBootBreaker(breaker).withBaseEnv(cfg.BaseEnv))
+	registerIfEnabled(reg, allowed, nodecore.BackendLlamaLocal, newConfiguredLlamaFactory(cfg.LlamaServerPath, cfg.LDLibraryPath, nodecore.PoolModeSolo, nodecore.BackendLlamaLocal, false, "local llama-server binary is not configured or missing", nodecore.FormatGGUF).withBootBreaker(breaker).withBaseEnv(cfg.BaseEnv))
+	registerIfEnabled(reg, allowed, nodecore.BackendLlamaRPC, newConfiguredLlamaFactory(cfg.LlamaServerPath, cfg.LDLibraryPath, nodecore.PoolModeMesh, nodecore.BackendLlamaRPC, true, "llama-server binary is not configured or missing", nodecore.FormatGGUF).withBootBreaker(breaker).withBaseEnv(cfg.BaseEnv))
 	registerIfEnabled(reg, allowed, nodecore.BackendSafetensors, NewSafetensorsSidecarFactory(stCfg))
 	registerIfEnabled(reg, allowed, nodecore.BackendONNXRuntime, NewONNXGenAIFactory(onnxCfg))
 	registerIfEnabled(reg, allowed, nodecore.BackendDiffusionLocal, diffusion.NewBackendFactory(cfg.DiffusionServerPath, cfg.LDLibraryPath).WithBootBreaker(breaker).WithBaseEnv(cfg.BaseEnv))
 	registerIfEnabled(reg, allowed, nodecore.BackendDiffusionSidecar, newDiffusionSidecarFactory(diffSidecarCfg))
 	registerIfEnabled(reg, allowed, nodecore.BackendWhisperLocal, whisper.NewBackendFactory(cfg.WhisperServerPath, cfg.LDLibraryPath).WithBootBreaker(breaker).WithBaseEnv(cfg.BaseEnv))
-	registerIfEnabled(reg, allowed, nodecore.BackendAudioLocal, newLlamaSpecializedSoloFactory(cfg.LlamaServerPath, cfg.LDLibraryPath, nodecore.BackendAudioLocal).withBootBreaker(breaker).withBaseEnv(cfg.BaseEnv))
-	registerIfEnabled(reg, allowed, nodecore.BackendOmniLocal, newLlamaSpecializedSoloFactory(cfg.LlamaServerPath, cfg.LDLibraryPath, nodecore.BackendOmniLocal).withBootBreaker(breaker).withBaseEnv(cfg.BaseEnv))
+	registerIfEnabled(reg, allowed, nodecore.BackendAudioLocal, newConfiguredLlamaFactory(cfg.LlamaServerPath, cfg.LDLibraryPath, nodecore.PoolModeSolo, nodecore.BackendAudioLocal, false, "llama-server binary is not configured or missing", nodecore.FormatGGUF, nodecore.FormatDirectory).withBootBreaker(breaker).withBaseEnv(cfg.BaseEnv))
+	registerIfEnabled(reg, allowed, nodecore.BackendOmniLocal, newConfiguredLlamaFactory(cfg.LlamaServerPath, cfg.LDLibraryPath, nodecore.PoolModeSolo, nodecore.BackendOmniLocal, false, "llama-server binary is not configured or missing", nodecore.FormatGGUF, nodecore.FormatDirectory).withBootBreaker(breaker).withBaseEnv(cfg.BaseEnv))
 	return reg
 }
 
@@ -124,126 +124,69 @@ func normalizeRegistryBackendKey(raw nodecore.EngineBackend) nodecore.EngineBack
 	return parsed
 }
 
-type llamaLocalFactory struct {
-	inner *llama.BackendFactory
+type configuredLlamaFactory struct {
+	inner      *llama.BackendFactory
+	mode       nodecore.PoolMode
+	backend    nodecore.EngineBackend
+	formats    []nodecore.ModelFormat
+	requireRPC bool
+	missingMsg string
 }
 
-var _ nodecore.InferenceBackendFactory = (*llamaLocalFactory)(nil)
+var _ nodecore.InferenceBackendFactory = (*configuredLlamaFactory)(nil)
 
-func newLlamaLocalFactory(llamaServerPath, ldLibraryPath string) *llamaLocalFactory {
-	return &llamaLocalFactory{
-		inner: llama.NewBackendFactory(llamaServerPath, ldLibraryPath),
+func newConfiguredLlamaFactory(
+	llamaServerPath, ldLibraryPath string,
+	mode nodecore.PoolMode,
+	backend nodecore.EngineBackend,
+	requireRPC bool,
+	missingMsg string,
+	formats ...nodecore.ModelFormat,
+) *configuredLlamaFactory {
+	return &configuredLlamaFactory{
+		inner:      llama.NewBackendFactory(llamaServerPath, ldLibraryPath),
+		mode:       mode,
+		backend:    backend,
+		formats:    formats,
+		requireRPC: requireRPC,
+		missingMsg: missingMsg,
 	}
 }
 
-func (f *llamaLocalFactory) withBootBreaker(cb *llama.PoolBootCircuitBreaker) *llamaLocalFactory {
+func (f *configuredLlamaFactory) withBootBreaker(cb *llama.PoolBootCircuitBreaker) *configuredLlamaFactory {
 	f.inner.WithBootBreaker(cb)
 	return f
 }
 
-func (f *llamaLocalFactory) withBaseEnv(env []string) *llamaLocalFactory {
+func (f *configuredLlamaFactory) withBaseEnv(env []string) *configuredLlamaFactory {
 	f.inner.WithBaseEnv(env)
 	return f
 }
 
-func (f *llamaLocalFactory) SupportsFormat(format nodecore.ModelFormat) bool {
-	return format == nodecore.FormatGGUF
+func (f *configuredLlamaFactory) SupportsFormat(format nodecore.ModelFormat) bool {
+	for _, allowed := range f.formats {
+		if format == allowed {
+			return true
+		}
+	}
+	return false
 }
 
-func (f *llamaLocalFactory) IsReady() bool {
+func (f *configuredLlamaFactory) IsReady() bool {
 	return f != nil && f.inner != nil && f.inner.IsReady()
 }
 
-func (f *llamaLocalFactory) SpawnPool(ctx context.Context, spec nodecore.PoolLaunchSpec) (nodecore.RunningPoolProcess, error) {
+func (f *configuredLlamaFactory) SpawnPool(ctx context.Context, spec nodecore.PoolLaunchSpec) (nodecore.RunningPoolProcess, error) {
 	if !f.IsReady() {
-		return nil, derr.New(derr.CodeValidation, 400, "local llama-server binary is not configured or missing", nil)
+		return nil, derr.New(derr.CodeValidation, 400, f.missingMsg, nil)
 	}
-	spec.Mode = nodecore.PoolModeSolo
-	spec.Backend = nodecore.BackendLlamaLocal
-	spec.RPCEndpoints = nil
-	return f.inner.SpawnPool(ctx, spec)
-}
-
-type llamaRPCFactory struct {
-	inner *llama.BackendFactory
-}
-
-var _ nodecore.InferenceBackendFactory = (*llamaRPCFactory)(nil)
-
-func newLlamaRPCFactory(llamaServerPath, ldLibraryPath string) *llamaRPCFactory {
-	return &llamaRPCFactory{
-		inner: llama.NewBackendFactory(llamaServerPath, ldLibraryPath),
-	}
-}
-
-func (f *llamaRPCFactory) withBootBreaker(cb *llama.PoolBootCircuitBreaker) *llamaRPCFactory {
-	f.inner.WithBootBreaker(cb)
-	return f
-}
-
-func (f *llamaRPCFactory) withBaseEnv(env []string) *llamaRPCFactory {
-	f.inner.WithBaseEnv(env)
-	return f
-}
-
-func (f *llamaRPCFactory) SupportsFormat(format nodecore.ModelFormat) bool {
-	return format == nodecore.FormatGGUF
-}
-
-func (f *llamaRPCFactory) IsReady() bool {
-	return f != nil && f.inner != nil && f.inner.IsReady()
-}
-
-func (f *llamaRPCFactory) SpawnPool(ctx context.Context, spec nodecore.PoolLaunchSpec) (nodecore.RunningPoolProcess, error) {
-	if !f.IsReady() {
-		return nil, derr.New(derr.CodeValidation, 400, "llama-server binary is not configured or missing", nil)
-	}
-	if len(spec.RPCEndpoints) == 0 {
+	if f.requireRPC && len(spec.RPCEndpoints) == 0 {
 		return nil, derr.New(derr.CodeValidation, 400, "llama_rpc backend requires at least one RPC endpoint", nil)
 	}
-	spec.Mode = nodecore.PoolModeMesh
-	spec.Backend = nodecore.BackendLlamaRPC
-	return f.inner.SpawnPool(ctx, spec)
-}
-
-type llamaSpecializedSoloFactory struct {
-	inner   *llama.BackendFactory
-	backend nodecore.EngineBackend
-}
-
-var _ nodecore.InferenceBackendFactory = (*llamaSpecializedSoloFactory)(nil)
-
-func newLlamaSpecializedSoloFactory(llamaServerPath, ldLibraryPath string, backend nodecore.EngineBackend) *llamaSpecializedSoloFactory {
-	return &llamaSpecializedSoloFactory{
-		inner:   llama.NewBackendFactory(llamaServerPath, ldLibraryPath),
-		backend: backend,
-	}
-}
-
-func (f *llamaSpecializedSoloFactory) withBootBreaker(cb *llama.PoolBootCircuitBreaker) *llamaSpecializedSoloFactory {
-	f.inner.WithBootBreaker(cb)
-	return f
-}
-
-func (f *llamaSpecializedSoloFactory) withBaseEnv(env []string) *llamaSpecializedSoloFactory {
-	f.inner.WithBaseEnv(env)
-	return f
-}
-
-func (f *llamaSpecializedSoloFactory) SupportsFormat(format nodecore.ModelFormat) bool {
-	return format == nodecore.FormatGGUF || format == nodecore.FormatDirectory
-}
-
-func (f *llamaSpecializedSoloFactory) IsReady() bool {
-	return f != nil && f.inner != nil && f.inner.IsReady()
-}
-
-func (f *llamaSpecializedSoloFactory) SpawnPool(ctx context.Context, spec nodecore.PoolLaunchSpec) (nodecore.RunningPoolProcess, error) {
-	if !f.IsReady() {
-		return nil, derr.New(derr.CodeValidation, 400, "llama-server binary is not configured or missing", nil)
-	}
-	spec.Mode = nodecore.PoolModeSolo
+	spec.Mode = f.mode
 	spec.Backend = f.backend
-	spec.RPCEndpoints = nil
+	if !f.requireRPC {
+		spec.RPCEndpoints = nil
+	}
 	return f.inner.SpawnPool(ctx, spec)
 }

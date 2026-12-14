@@ -1,0 +1,64 @@
+#!/usr/bin/env sh
+set -eu
+
+if [ "${ALLOW_MAIN_COMMIT:-0}" != "1" ]; then
+  CURRENT_BRANCH=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+  if [ "$CURRENT_BRANCH" = "main" ] || [ "$CURRENT_BRANCH" = "master" ]; then
+    echo "[Ring 1 Guard] Refusing direct commit on immutable '$CURRENT_BRANCH' branch. Create a short-lived feat/*, fix/*, refactor/*, chore/*, or docs/* branch." >&2
+    exit 1
+  fi
+fi
+
+STAGED=$(git diff --cached --name-only --diff-filter=ACMR)
+if [ -z "$STAGED" ]; then
+  exit 0
+fi
+
+printf '%s\n' "$STAGED" | while IFS= read -r f; do
+  [ -z "$f" ] && continue
+  base=$(basename "$f")
+  case "$base" in
+    .env.example) ;;
+    .env|.env.*)
+      echo "[Ring 1 Guard] Refusing commit: live .env file staged ($f)." >&2
+      exit 1
+      ;;
+  esac
+  case "$f" in
+    dist/*|build/*|out/*|coverage/*|assets/*|data/*|.next/*|*/.next/*|_next/*|*/_next/*|node_modules/*|*/node_modules/*|*.exe|*.dll|*.so|*.dylib|*.test|*.tsbuildinfo)
+      echo "[Ring 1 Guard] Refusing commit: generated build artifact or binary staged ($f)." >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [ "${SKIP_GITLEAKS:-0}" != "1" ]; then
+  GOPATH_BIN="$(go env GOPATH 2>/dev/null || true)/bin"
+  if command -v gitleaks >/dev/null 2>&1; then
+    gitleaks protect --staged --redact --config .gitleaks.toml
+  elif [ -n "$GOPATH_BIN" ] && [ -x "$GOPATH_BIN/gitleaks" ]; then
+    "$GOPATH_BIN/gitleaks" protect --staged --redact --config .gitleaks.toml
+  elif [ -x "${HOME:-}/.local/bin/gitleaks" ]; then
+    "$HOME/.local/bin/gitleaks" protect --staged --redact --config .gitleaks.toml
+  else
+    echo "[Ring 1 Guard] gitleaks not found in PATH or GOPATH/bin (install gitleaks or set SKIP_GITLEAKS=1 explicitly)." >&2
+    exit 1
+  fi
+fi
+
+GO_FILES=$(printf '%s\n' "$STAGED" | grep '\.go$' || true)
+if [ -n "$GO_FILES" ]; then
+  UNFORMATTED=$(printf '%s\n' "$GO_FILES" | while IFS= read -r gf; do
+    if [ -n "$gf" ]; then
+      if [ -n "$(git show ":$gf" | gofmt -l)" ]; then
+        printf '%s\n' "$gf"
+      fi
+    fi
+  done)
+  if [ -n "$UNFORMATTED" ]; then
+    echo "[Ring 1 Guard] Unformatted staged Go files:" >&2
+    echo "$UNFORMATTED" >&2
+    exit 1
+  fi
+  CGO_ENABLED=0 go vet ./...
+fi

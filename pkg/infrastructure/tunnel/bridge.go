@@ -160,25 +160,12 @@ func (HostEnvironment) LANEndpoints(port int) []string {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagPointToPoint != 0 {
 			continue
 		}
-		if isVirtualNetworkInterface(iface.Name) {
+		if nodecore.IsVirtualNetworkInterface(iface.Name) {
 			continue
 		}
 		out = appendInterfaceLANEndpoints(out, iface, port)
 	}
 	return out
-}
-
-func isVirtualNetworkInterface(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	for _, prefix := range []string{
-		"docker", "veth", "br-", "virbr", "cni", "flannel", "calico",
-		"tun", "tap", "utun", "wg", "tailscale", "wsl", "vethernet", "lo",
-	} {
-		if strings.HasPrefix(lower, prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 func appendInterfaceLANEndpoints(out []string, iface net.Interface, port int) []string {

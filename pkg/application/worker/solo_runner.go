@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/url"
 	"path"
-	"runtime"
 	"strings"
 	"time"
 
@@ -20,56 +19,69 @@ const (
 	soloHealthBootTimeout  = 90 * time.Second
 )
 
-func llamaServerBinaryName() string {
-	if runtime.GOOS == "windows" {
-		return "llama-server.exe"
-	}
-	return "llama-server"
-}
-
 func (e *Engine) startConfigureSoloEngine(sessionCtx context.Context, ctrl protocol.ControlMsg, sendJSON func(protocol.ControlMsg) error) {
 	soloCtx, cancel := context.WithCancel(sessionCtx)
 	e.mu.Lock()
-	prevCancel := e.soloCancel
-	e.soloGen++
-	gen := e.soloGen
-	e.soloCancel = cancel
+	prevCancel := e.sup.soloCancel
+	e.sup.soloGen++
+	gen := e.sup.soloGen
+	e.sup.soloCancel = cancel
 	e.mu.Unlock()
 
 	cancelIfNonNil(prevCancel)
 	go e.runConfigureSolo(soloCtx, gen, ctrl, sendJSON)
 }
 
+func (e *Engine) beginSoloOpLocked() (chan struct{}, chan struct{}) {
+	prevDone := e.sup.soloOpDone
+	myDone := make(chan struct{})
+	e.sup.soloOpDone = myDone
+	return prevDone, myDone
+}
+
+func finishSoloOp(done chan struct{}) {
+	if done != nil {
+		close(done)
+	}
+}
+
 func (e *Engine) runConfigureSolo(ctx context.Context, gen uint64, ctrl protocol.ControlMsg, sendJSON func(protocol.ControlMsg) error) {
+	e.mu.Lock()
+	prevDone, myDone := e.beginSoloOpLocked()
+	e.mu.Unlock()
+	defer finishSoloOp(myDone)
+	if prevDone != nil {
+		<-prevDone
+	}
 	e.stopDetachedSoloProcess()
-	targetBackend := resolveTargetBackend(ctrl)
 	if !e.setSoloStageIfCurrent(gen, ctrl.ModelID, SoloStatusPulling, StatusDownloading) {
 		return
 	}
-	if err := e.validateSoloConfigureInputs(&ctrl); err != nil {
-		e.reportSoloFailure(ctx, gen, ctrl, targetBackend, sendJSON, err)
+	targetBackend, err := e.validateSoloConfigureInputs(&ctrl)
+	if err != nil {
+		e.reportSoloFailure(ctx, gen, ctrl, strings.TrimSpace(ctrl.TargetBackend), sendJSON, err)
 		return
 	}
 
-	packRuntimeDir, err := e.ensureBackendRuntimePack(ctx, targetBackend)
+	packRuntimeDir, err := e.ensureBackendRuntimePack(ctx, string(targetBackend))
 	if err != nil {
-		e.reportSoloFailure(ctx, gen, ctrl, targetBackend, sendJSON, err)
+		e.reportSoloFailure(ctx, gen, ctrl, string(targetBackend), sendJSON, err)
 		return
 	}
 
 	modelPath, digest, compPaths, err := e.pullVerifiedSoloBundle(ctx, ctrl)
 	digests, freeMiB, freeProbed := e.refreshDiskAndCacheInventory()
 	if err != nil {
-		e.reportSoloFailure(ctx, gen, ctrl, targetBackend, sendJSON, err)
+		e.reportSoloFailure(ctx, gen, ctrl, string(targetBackend), sendJSON, err)
 		return
 	}
 	if !e.setSoloStageIfCurrent(gen, ctrl.ModelID, SoloStatusStarting, SoloStatusStarting) {
 		return
 	}
 
-	soloPort, proc, relayStops, err := e.bootAndProbeSoloProcess(ctx, ctrl, modelPath, digest, targetBackend, packRuntimeDir, compPaths)
+	soloPort, proc, relayStops, err := e.bootAndProbeSoloProcess(ctx, ctrl, modelPath, digest, string(targetBackend), packRuntimeDir, compPaths)
 	if err != nil {
-		e.reportSoloFailure(ctx, gen, ctrl, targetBackend, sendJSON, err)
+		e.reportSoloFailure(ctx, gen, ctrl, string(targetBackend), sendJSON, err)
 		return
 	}
 
@@ -80,28 +92,36 @@ func (e *Engine) runConfigureSolo(ctx context.Context, gen uint64, ctrl protocol
 		return
 	}
 
-	e.emitSoloReady(ctrl, digest, targetBackend, execMode, soloPort, digests, freeMiB, freeProbed, sendJSON)
-	go e.watchSoloProcessExit(ctx, gen, ctrl, targetBackend, proc, sendJSON)
+	e.emitSoloReady(ctrl, digest, string(targetBackend), execMode, soloPort, digests, freeMiB, freeProbed, sendJSON)
+	go e.watchSoloProcessExit(ctx, gen, ctrl, string(targetBackend), proc, sendJSON)
 }
 
-func (e *Engine) validateSoloConfigureInputs(ctrl *protocol.ControlMsg) error {
+func (e *Engine) validateSoloConfigureInputs(ctrl *protocol.ControlMsg) (nodecore.EngineBackend, error) {
+	targetBackend, err := resolveTargetBackend(*ctrl)
+	if err != nil {
+		return "", err
+	}
+	ctrl.TargetBackend = string(targetBackend)
 	if strings.TrimSpace(ctrl.Task) != "" {
 		parsedTask, err := nodecore.ParseModelTask(ctrl.Task)
 		if err != nil {
-			return err
+			return "", err
 		}
 		ctrl.Task = string(parsedTask)
 	}
-	return e.validateModelControlURLs(*ctrl)
+	if err := e.validateModelControlURLs(*ctrl); err != nil {
+		return "", err
+	}
+	return targetBackend, nil
 }
 
 func (e *Engine) setSoloStageIfCurrent(gen uint64, modelID, soloStage, workerStatus string) bool {
 	e.mu.Lock()
 	paused, _ := e.effectivePauseLocked()
-	valid := e.running && !paused && !e.pauseDraining && e.soloGen == gen
+	valid := e.running && !paused && !e.sched.pauseDraining && e.sup.soloGen == gen
 	if valid {
 		e.soloStatus = soloStage
-		e.soloModelID = modelID
+		e.soloModelID = nodecore.ModelID(nodecore.NormalizeModelID(modelID))
 		if workerStatus != "" {
 			e.status = workerStatus
 		}
@@ -149,7 +169,7 @@ func (e *Engine) watchSoloProcessExit(
 		ts.closeTargetStreams(protocol.TunnelTargetSoloHTTP)
 		ts.closeTargetStreams(protocol.TunnelTargetMeshRelay)
 	}
-	e.restoreIdleRPCAfterSolo()
+	e.restoreIdleRPCAfterSolo(gen)
 	e.notifyObservers()
 	if sendJSON != nil {
 		if err := sendJSON(protocol.ControlMsg{
@@ -167,21 +187,21 @@ func (e *Engine) watchSoloProcessExit(
 
 func (e *Engine) detachCrashedSoloProcess(gen uint64, proc RunningRPCProcess, reason string) (*tunnelStreams, bool) {
 	e.mu.Lock()
-	if !e.running || e.soloGen != gen || e.soloProc != proc {
+	if !e.running || e.sup.soloGen != gen || e.sup.soloProc != proc {
 		e.mu.Unlock()
 		return nil, false
 	}
-	stops := e.relayStops
-	e.relayStops = nil
-	e.soloProc = nil
-	e.soloPort = 0
+	stops := e.tunnelCoord.relayStops
+	e.tunnelCoord.relayStops = nil
+	e.sup.soloProc = nil
+	e.sup.soloPort = 0
 	e.soloStatus = SoloStatusError
 	e.lastError = reason
 	if e.executionMode == protocol.ExecutionModeSolo || e.executionMode == protocol.ExecutionModeMesh {
 		e.executionMode = ""
 	}
 	e.resetWorkerStatusAfterSoloLocked()
-	ts := e.activeStreams
+	ts := e.tunnelCoord.activeStreams
 	e.mu.Unlock()
 
 	invokeRelayStops(stops)
@@ -215,15 +235,19 @@ func (e *Engine) emitSoloReady(
 	e.addLog("%s engine ready on 127.0.0.1:%d for model %s (%s)", execMode, soloPort, ctrl.ModelID, targetBackend)
 }
 
-func resolveTargetBackend(ctrl protocol.ControlMsg) string {
-	if parsed, err := nodecore.ParseEngineBackend(ctrl.TargetBackend); err == nil {
-		return parsed.String()
+func resolveTargetBackend(ctrl protocol.ControlMsg) (nodecore.EngineBackend, error) {
+	if strings.TrimSpace(ctrl.TargetBackend) == "" {
+		return "", derr.New(derr.CodeValidation, 400, "targetBackend is required", nil)
 	}
-	return string(nodecore.BackendLlamaLocal)
+	parsed, err := nodecore.ParseEngineBackend(ctrl.TargetBackend)
+	if err != nil {
+		return "", derr.Wrap(derr.CodeValidation, 400, "invalid targetBackend: "+strings.TrimSpace(ctrl.TargetBackend), err)
+	}
+	return parsed, nil
 }
 
 func (e *Engine) pullVerifiedSoloModel(ctx context.Context, ctrl protocol.ControlMsg) (string, string, error) {
-	if e.modelCache == nil {
+	if e.sup.modelCache == nil {
 		return "", "", derr.New(derr.CodeUpstreamFailure, 503, "model cache verifier is not configured", nil)
 	}
 	_, _, baseURL, _, dataDir := e.snapshotDownloadPolicy()
@@ -236,7 +260,7 @@ func (e *Engine) pullVerifiedSoloModel(ctx context.Context, ctrl protocol.Contro
 	if err != nil {
 		return "", "", err
 	}
-	return e.modelCache.EnsureModelCached(ctx, dataDir, ctrl.ModelID, fileName, downloadURL, ctrl.ModelSHA256, nil)
+	return e.sup.modelCache.EnsureModelCached(ctx, dataDir, ctrl.ModelID, fileName, downloadURL, ctrl.ModelSHA256, nil)
 }
 
 func resolveModelCacheFileName(ctrl protocol.ControlMsg) string {
@@ -265,7 +289,7 @@ func (e *Engine) bootAndProbeSoloProcess(
 	modelPath, digest, targetBackend, packRuntimeDir string,
 	compPaths map[string]string,
 ) (int, RunningRPCProcess, []func(), error) {
-	if e.solo == nil {
+	if e.sup.soloPool == nil && e.sup.solo == nil {
 		return 0, nil, nil, derr.New(derr.CodeUpstreamFailure, 503, "solo engine supervisor is not configured", nil)
 	}
 	soloPort, err := e.allocateLoopbackPort()
@@ -279,20 +303,23 @@ func (e *Engine) bootAndProbeSoloProcess(
 		runtimeDir = e.runtimeDir
 	}
 	baseRuntimeDir := e.runtimeDir
-	localRPCPort := e.localPort
-	gpus := append([]protocol.GpuInfo(nil), e.activeGPUs...)
+	localRPCPort := e.sup.localPort
+	if localRPCPort <= 0 {
+		localRPCPort = e.sup.reservedRPCPort
+	}
+	gpus := append([]protocol.GpuInfo(nil), e.sup.activeGPUs...)
 	e.mu.Unlock()
 
 	execMode := resolveSoloOrMeshExecMode(ctrl.ExecutionMode)
 	spec := SoloEngineSpec{
-		PoolID:         ctrl.PoolID,
-		ExecutionMode:  execMode,
-		ModelID:        ctrl.ModelID,
+		PoolID:         nodecore.PoolID(strings.TrimSpace(ctrl.PoolID)),
+		ExecutionMode:  nodecore.PoolMode(execMode),
+		ModelID:        nodecore.ModelID(nodecore.NormalizeModelID(ctrl.ModelID)),
 		ModelPath:      modelPath,
-		ModelSHA256:    digest,
-		ModelFormat:    ctrl.ModelFormat,
-		Task:           ctrl.Task,
-		TargetBackend:  targetBackend,
+		ModelSHA256:    nodecore.SHA256Digest(digest),
+		ModelFormat:    nodecore.ModelFormat(strings.TrimSpace(ctrl.ModelFormat)),
+		Task:           nodecore.ModelTask(strings.TrimSpace(ctrl.Task)),
+		TargetBackend:  nodecore.EngineBackend(targetBackend),
 		RuntimeDir:     runtimeDir,
 		ListenPort:     soloPort,
 		ContextLength:  ctrl.ContextLength,
@@ -308,20 +335,38 @@ func (e *Engine) bootAndProbeSoloProcess(
 		return 0, nil, nil, mErr
 	}
 
-	proc, err := e.solo.SpawnSolo(ctx, spec)
+	proc, poolProc, err := e.spawnSoloWithPorts(ctx, spec)
 	if err != nil {
 		invokeRelayStops(relayStops)
 		return 0, nil, nil, err
 	}
-	if bp, ok := proc.(nodecore.BoundPortProcess); ok && bp.BoundPort() > 0 {
-		soloPort = bp.BoundPort()
+	if poolProc != nil && poolProc.BoundPort() > 0 {
+		soloPort = poolProc.BoundPort()
 	}
 	if err := e.probeSoloHealthUntilReady(ctx, soloPort, proc); err != nil {
+		if poolProc != nil {
+			poolProc.MarkBootOutcome(false)
+		}
 		invokeRelayStops(relayStops)
 		proc.Stop()
 		return 0, nil, nil, err
 	}
+	if poolProc != nil {
+		poolProc.MarkBootOutcome(true)
+	}
 	return soloPort, proc, relayStops, nil
+}
+
+func (e *Engine) spawnSoloWithPorts(ctx context.Context, spec SoloEngineSpec) (RunningRPCProcess, SoloPoolProcess, error) {
+	if e.sup.soloPool != nil {
+		poolProc, err := e.sup.soloPool.SpawnSoloPool(ctx, spec)
+		if err != nil {
+			return nil, nil, err
+		}
+		return poolProc, poolProc, nil
+	}
+	proc, err := e.sup.solo.SpawnSolo(ctx, spec)
+	return proc, nil, err
 }
 
 func (e *Engine) prepareSoloOrLeaderMeshRPC(
@@ -369,14 +414,14 @@ func (e *Engine) prepareLeaderMeshSpec(
 }
 
 func (e *Engine) soloHealthTimeout() time.Duration {
-	if e.soloBootTimeout > 0 {
-		return e.soloBootTimeout
+	if e.sup.soloBootTimeout > 0 {
+		return e.sup.soloBootTimeout
 	}
 	return soloHealthBootTimeout
 }
 
 func (e *Engine) probeSoloHealthUntilReady(ctx context.Context, port int, proc RunningRPCProcess) error {
-	if e.loopback == nil {
+	if e.tunnelCoord.loopback == nil {
 		return derr.New(derr.CodeUpstreamFailure, 503, "loopback transport is not configured", nil)
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, e.soloHealthTimeout())
@@ -386,7 +431,7 @@ func (e *Engine) probeSoloHealthUntilReady(ctx context.Context, port int, proc R
 	defer ticker.Stop()
 
 	for {
-		if e.loopback.ProbeHTTPHealth(probeCtx, port) {
+		if e.tunnelCoord.loopback.ProbeHTTPHealth(probeCtx, port) {
 			return nil
 		}
 		select {
@@ -402,14 +447,14 @@ func (e *Engine) probeSoloHealthUntilReady(ctx context.Context, port int, proc R
 func (e *Engine) activateSoloProcess(gen uint64, modelID string, soloPort int, proc RunningRPCProcess, relayStops []func(), execMode string) bool {
 	e.mu.Lock()
 	paused, _ := e.effectivePauseLocked()
-	valid := e.running && !paused && !e.pauseDraining && e.soloGen == gen
+	valid := e.running && !paused && !e.sched.pauseDraining && e.sup.soloGen == gen
 	if valid {
-		e.soloPort = soloPort
-		e.soloProc = proc
-		e.relayStops = relayStops
+		e.sup.soloPort = soloPort
+		e.sup.soloProc = proc
+		e.tunnelCoord.relayStops = relayStops
 		e.executionMode = execMode
 		e.soloStatus = SoloStatusReady
-		e.soloModelID = modelID
+		e.soloModelID = nodecore.ModelID(nodecore.NormalizeModelID(modelID))
 		e.status = SoloStatusReady
 	}
 	e.mu.Unlock()
@@ -422,7 +467,7 @@ func (e *Engine) activateSoloProcess(gen uint64, modelID string, soloPort int, p
 func (e *Engine) reportSoloFailure(ctx context.Context, gen uint64, ctrl protocol.ControlMsg, targetBackend string, sendJSON func(protocol.ControlMsg) error, err error) {
 	if ctx.Err() != nil {
 		e.mu.Lock()
-		if e.soloGen == gen {
+		if e.sup.soloGen == gen {
 			e.soloStatus = SoloStatusIdle
 			e.soloModelID = ""
 			e.resetWorkerStatusAfterSoloLocked()
@@ -431,10 +476,10 @@ func (e *Engine) reportSoloFailure(ctx context.Context, gen uint64, ctrl protoco
 		return
 	}
 	e.mu.Lock()
-	current := e.soloGen == gen
+	current := e.sup.soloGen == gen
 	if current {
 		e.soloStatus = SoloStatusError
-		e.soloModelID = ctrl.ModelID
+		e.soloModelID = nodecore.ModelID(nodecore.NormalizeModelID(ctrl.ModelID))
 		e.lastError = err.Error()
 		e.resetWorkerStatusAfterSoloLocked()
 	}
@@ -442,7 +487,7 @@ func (e *Engine) reportSoloFailure(ctx context.Context, gen uint64, ctrl protoco
 	if !current {
 		return
 	}
-	e.restoreIdleRPCAfterSolo()
+	e.restoreIdleRPCAfterSolo(gen)
 	e.notifyObservers()
 	if sendJSON != nil {
 		if sErr := sendJSON(protocol.ControlMsg{
@@ -458,10 +503,14 @@ func (e *Engine) reportSoloFailure(ctx context.Context, gen uint64, ctrl protoco
 	e.addLog("SOLO engine setup failed for %s: %v", ctrl.ModelID, err)
 }
 
-func (e *Engine) restoreIdleRPCAfterSolo() {
+func (e *Engine) restoreIdleRPCAfterSolo(expectedGen uint64) {
 	e.mu.Lock()
+	current := e.running && e.sup.soloGen == expectedGen && e.sup.soloProc == nil
 	runCtx := e.runCtx
 	e.mu.Unlock()
+	if !current {
+		return
+	}
 	if err := e.ensureConnectedIdleRPC(runCtx); err != nil && (runCtx == nil || runCtx.Err() == nil) {
 		e.logger.Warn("worker_rpc_restore_after_solo_failed", "error", err.Error())
 	}
@@ -469,12 +518,12 @@ func (e *Engine) restoreIdleRPCAfterSolo() {
 
 func (e *Engine) stopDetachedSoloProcess() {
 	e.mu.Lock()
-	proc := e.soloProc
-	e.soloProc = nil
-	e.soloPort = 0
-	stops := e.relayStops
-	e.relayStops = nil
-	ts := e.activeStreams
+	proc := e.sup.soloProc
+	e.sup.soloProc = nil
+	e.sup.soloPort = 0
+	stops := e.tunnelCoord.relayStops
+	e.tunnelCoord.relayStops = nil
+	ts := e.tunnelCoord.activeStreams
 	if e.executionMode == protocol.ExecutionModeSolo || e.executionMode == protocol.ExecutionModeMesh {
 		e.executionMode = ""
 	}
@@ -490,29 +539,43 @@ func (e *Engine) stopDetachedSoloProcess() {
 	}
 }
 
-func (e *Engine) detachSoloCancellation() (context.CancelFunc, RunningRPCProcess, []func(), *tunnelStreams, bool) {
+func (e *Engine) detachSoloCancellation() (context.CancelFunc, RunningRPCProcess, []func(), *tunnelStreams, bool, uint64, chan struct{}, chan struct{}) {
 	e.mu.Lock()
-	cancel := e.soloCancel
-	e.soloCancel = nil
-	e.soloGen++
-	proc := e.soloProc
-	e.soloProc = nil
-	hadSolo := proc != nil || e.soloPort > 0 || e.soloStatus != SoloStatusIdle
-	e.soloPort = 0
+	cancel := e.sup.soloCancel
+	e.sup.soloCancel = nil
+	e.sup.soloGen++
+	stopGen := e.sup.soloGen
+	prevDone, myDone := e.beginSoloOpLocked()
+	proc := e.sup.soloProc
+	e.sup.soloProc = nil
+	hadSolo := proc != nil || e.sup.soloPort > 0 || e.soloStatus != SoloStatusIdle
+	e.sup.soloPort = 0
 	e.soloStatus = SoloStatusIdle
 	e.soloModelID = ""
-	stops := e.relayStops
-	e.relayStops = nil
-	ts := e.activeStreams
+	stops := e.tunnelCoord.relayStops
+	e.tunnelCoord.relayStops = nil
+	ts := e.tunnelCoord.activeStreams
 	if e.executionMode == protocol.ExecutionModeSolo || e.executionMode == protocol.ExecutionModeMesh {
 		e.executionMode = ""
 	}
 	e.resetWorkerStatusAfterSoloLocked()
 	e.mu.Unlock()
-	return cancel, proc, stops, ts, hadSolo
+	return cancel, proc, stops, ts, hadSolo, stopGen, prevDone, myDone
 }
 
-func (e *Engine) finishStopSoloEngine(reason string, proc RunningRPCProcess, stops []func(), ts *tunnelStreams, hadSolo bool) {
+func (e *Engine) finishStopSoloEngine(
+	reason string,
+	proc RunningRPCProcess,
+	stops []func(),
+	ts *tunnelStreams,
+	hadSolo bool,
+	stopGen uint64,
+	prevDone chan struct{},
+	myDone chan struct{},
+) {
+	if prevDone != nil {
+		<-prevDone
+	}
 	invokeRelayStops(stops)
 	if ts != nil {
 		ts.closeTargetStreams(protocol.TunnelTargetSoloHTTP)
@@ -521,8 +584,9 @@ func (e *Engine) finishStopSoloEngine(reason string, proc RunningRPCProcess, sto
 	if proc != nil {
 		proc.Stop()
 	}
+	finishSoloOp(myDone)
 	if reason == "gateway_stop_solo_engine" {
-		e.restoreIdleRPCAfterSolo()
+		e.restoreIdleRPCAfterSolo(stopGen)
 	}
 	if hadSolo {
 		e.logger.Info("worker_solo_engine_stopped", "reason", reason)
@@ -531,13 +595,13 @@ func (e *Engine) finishStopSoloEngine(reason string, proc RunningRPCProcess, sto
 }
 
 func (e *Engine) stopSoloEngine(reason string) {
-	cancel, proc, stops, ts, hadSolo := e.detachSoloCancellation()
+	cancel, proc, stops, ts, hadSolo, stopGen, prevDone, myDone := e.detachSoloCancellation()
 	cancelIfNonNil(cancel)
-	e.finishStopSoloEngine(reason, proc, stops, ts, hadSolo)
+	e.finishStopSoloEngine(reason, proc, stops, ts, hadSolo, stopGen, prevDone, myDone)
 }
 
 func (e *Engine) stopSoloEngineAsync(reason string) {
-	cancel, proc, stops, ts, hadSolo := e.detachSoloCancellation()
+	cancel, proc, stops, ts, hadSolo, stopGen, prevDone, myDone := e.detachSoloCancellation()
 	cancelIfNonNil(cancel)
-	go e.finishStopSoloEngine(reason, proc, stops, ts, hadSolo)
+	go e.finishStopSoloEngine(reason, proc, stops, ts, hadSolo, stopGen, prevDone, myDone)
 }

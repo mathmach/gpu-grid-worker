@@ -7,12 +7,8 @@ import (
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/derr"
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/nodecore"
 	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/hardware"
+	"github.com/mathmach/gpu-grid-worker/tests/unit/testkit"
 )
-
-func hasCode(err error, code derr.Code) bool {
-	appErr, ok := derr.AsAppError(err)
-	return ok && appErr.Code == code
-}
 
 func TestIsDedicatedGPURejectsSoftwareAndIntegratedAdapters(t *testing.T) {
 	inspector := hardware.NewVulkanInspector()
@@ -75,7 +71,7 @@ func TestParseVulkanDeviceListFiltersSoftwareSortsDedicatedFirstAndPreservesVRAM
 	}
 
 	noGPUErr := hardware.ErrNoVulkanGPU()
-	if !hasCode(noGPUErr, derr.CodeNoVulkanGPU) || derr.StatusOf(noGPUErr) != 422 {
+	if !testkit.HasCode(noGPUErr, derr.CodeNoVulkanGPU) || derr.StatusOf(noGPUErr) != 422 {
 		t.Fatalf("expected 422 CodeNoVulkanGPU from ErrNoVulkanGPU, got %v", noGPUErr)
 	}
 }

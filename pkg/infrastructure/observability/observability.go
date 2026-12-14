@@ -5,9 +5,11 @@ import (
 	"log/slog"
 	"math"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/trace"
 )
@@ -48,7 +50,50 @@ type PercentileSummary struct {
 	P50   float64 `json:"p50"`
 	P95   float64 `json:"p95"`
 	P99   float64 `json:"p99"`
+	P999  float64 `json:"p999"`
 	Max   float64 `json:"max"`
+}
+
+type HostUSEMetrics struct {
+	CollectedAt     string  `json:"collectedAt"`
+	CPUCount        int     `json:"cpuCount"`
+	Goroutines      int     `json:"goroutines"`
+	HeapAllocBytes  uint64  `json:"heapAllocBytes"`
+	HeapSysBytes    uint64  `json:"heapSysBytes"`
+	GCPauseTotalMs  float64 `json:"gcPauseTotalMs"`
+	DiskTotalBytes  uint64  `json:"diskTotalBytes"`
+	DiskFreeBytes   uint64  `json:"diskFreeBytes"`
+	DiskUsedBytes   uint64  `json:"diskUsedBytes"`
+	DiskUtilPct     float64 `json:"diskUtilPct"`
+	DiskProbeErrors int64   `json:"diskProbeErrors"`
+}
+
+func CollectHostUSEMetrics(diskPath string) HostUSEMetrics {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	tot, free, diskErr := readDiskUSEBytes(diskPath)
+	var used uint64
+	var utilPct float64
+	var diskErrors int64
+	if diskErr != nil {
+		diskErrors = 1
+	} else if tot > 0 && tot >= free {
+		used = tot - free
+		utilPct = RoundMetric(float64(used) * 100.0 / float64(tot))
+	}
+	return HostUSEMetrics{
+		CollectedAt:     time.Now().UTC().Format(time.RFC3339),
+		CPUCount:        runtime.NumCPU(),
+		Goroutines:      runtime.NumGoroutine(),
+		HeapAllocBytes:  ms.HeapAlloc,
+		HeapSysBytes:    ms.HeapSys,
+		GCPauseTotalMs:  RoundMetric(float64(ms.PauseTotalNs) / 1e6),
+		DiskTotalBytes:  tot,
+		DiskFreeBytes:   free,
+		DiskUsedBytes:   used,
+		DiskUtilPct:     utilPct,
+		DiskProbeErrors: diskErrors,
+	}
 }
 
 type RingHistogram struct {
@@ -116,6 +161,7 @@ func (h *RingHistogram) Snapshot() PercentileSummary {
 		P50:   RoundMetric(percentileSorted(h.sorted, 0.50)),
 		P95:   RoundMetric(percentileSorted(h.sorted, 0.95)),
 		P99:   RoundMetric(percentileSorted(h.sorted, 0.99)),
+		P999:  RoundMetric(percentileSorted(h.sorted, 0.999)),
 		Max:   RoundMetric(h.sorted[len(h.sorted)-1]),
 	}
 	h.dirty = false
@@ -142,6 +188,7 @@ func ComputePercentiles(values []float64) PercentileSummary {
 		P50:   RoundMetric(percentileSorted(cp, 0.50)),
 		P95:   RoundMetric(percentileSorted(cp, 0.95)),
 		P99:   RoundMetric(percentileSorted(cp, 0.99)),
+		P999:  RoundMetric(percentileSorted(cp, 0.999)),
 		Max:   RoundMetric(cp[len(cp)-1]),
 	}
 }

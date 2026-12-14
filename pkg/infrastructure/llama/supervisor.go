@@ -3,7 +3,6 @@ package llama
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/nodecore"
+	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/tunnel"
 	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/workerconfig"
 )
 
@@ -158,13 +158,14 @@ func StartSupervisedProcess(ctx context.Context, cfg ProcessLaunchConfig) (*Supe
 
 	if strings.TrimSpace(cfg.HealthCheckURL) != "" {
 		if err := waitForSupervisedHealth(ctx, proc, cfg.HealthCheckURL, cfg.StartupTimeout); err != nil {
-			if IsAddressInUseOutput(proc.StderrTail()) {
-				proc.abortBoot()
-			} else {
-				proc.finishBoot(false)
-			}
-			proc.Stop()
+			failSupervisedHealthBoot(proc)
 			return nil, err
+		}
+		select {
+		case <-proc.Done():
+			failSupervisedHealthBoot(proc)
+			return nil, fmt.Errorf("supervised process exited prematurely: %s", proc.StderrTail())
+		default:
 		}
 		proc.MarkReady()
 		proc.finishBoot(true)
@@ -262,8 +263,22 @@ func waitForSupervisedHealth(ctx context.Context, proc *SupervisedProcess, healt
 	defer ticker.Stop()
 
 	for {
-		if probeHTTPHealthReady(waitCtx, client, healthURL) {
-			return nil
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-waitCtx.Done():
+			return fmt.Errorf("timed out waiting for supervised process health (%s)", proc.StderrTail())
+		case <-proc.Done():
+			return fmt.Errorf("supervised process exited prematurely: %s", proc.StderrTail())
+		default:
+		}
+		if tunnel.ProbeHTTPStatus(waitCtx, client, healthURL) == http.StatusOK {
+			select {
+			case <-proc.Done():
+				return fmt.Errorf("supervised process exited prematurely: %s", proc.StderrTail())
+			default:
+				return nil
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -277,23 +292,13 @@ func waitForSupervisedHealth(ctx context.Context, proc *SupervisedProcess, healt
 	}
 }
 
-func probeHTTPHealthReady(ctx context.Context, client *http.Client, healthURL string) bool {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
-	if err != nil {
-		return false
+func failSupervisedHealthBoot(proc *SupervisedProcess) {
+	if IsAddressInUseOutput(proc.StderrTail()) {
+		proc.abortBoot()
+	} else {
+		proc.finishBoot(false)
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	if _, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); copyErr != nil {
-		resp.Body.Close()
-		return false
-	}
-	if closeErr := resp.Body.Close(); closeErr != nil {
-		return false
-	}
-	return resp.StatusCode == http.StatusOK
+	proc.Stop()
 }
 
 func mergeEnvOverrides(base, extra []string) []string {

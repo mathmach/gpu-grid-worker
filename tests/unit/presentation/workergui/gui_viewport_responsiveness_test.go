@@ -181,7 +181,7 @@ func TestViewportResizeShortCircuitChecklistSignatureAndErrorLocalization(t *tes
 		t.Fatalf("expected localized cached badge in captions, got en=%q pt=%q", capEN, capPT)
 	}
 
-	if gotPT := workergui.FormatWorkerError("pt-BR", "Connection error — retrying automatically"); gotPT != "Erro de conexão — reconectando automaticamente" {
+	if gotPT := workergui.FormatWorkerError("pt-BR", "Connection error - retrying automatically"); gotPT != "Erro de conexão - reconectando automaticamente" {
 		t.Fatalf("expected pt-BR retry fallback translation, got %q", gotPT)
 	}
 }

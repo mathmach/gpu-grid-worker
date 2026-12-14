@@ -99,32 +99,26 @@ func ComputeWrapLength(width int) int {
 	return max(240, width-48)
 }
 
-func ComputeSimpleGeometry(screenW, screenH int) string {
-	targetW := 680
-	targetH := 520
+func computeClampedWindowGeometry(targetW, targetH, minH, screenW, screenH int) string {
 	if screenW > 0 && targetW > screenW-60 {
 		targetW = max(380, screenW-60)
 	}
 	if screenH > 0 && targetH > screenH-80 {
-		targetH = max(460, screenH-80)
+		targetH = max(minH, screenH-80)
 	}
 	return fmt.Sprintf("%dx%d", targetW, targetH)
 }
 
+func ComputeSimpleGeometry(screenW, screenH int) string {
+	return computeClampedWindowGeometry(680, 520, 460, screenW, screenH)
+}
+
 func ComputeInitialGeometry(screenW, screenH int) string {
 	targetW := 920
-	targetH := 760
 	if screenW >= 1600 && screenH >= 900 {
 		targetW = 1140
-		targetH = 760
 	}
-	if screenW > 0 && targetW > screenW-60 {
-		targetW = max(380, screenW-60)
-	}
-	if screenH > 0 && targetH > screenH-80 {
-		targetH = max(480, screenH-80)
-	}
-	return fmt.Sprintf("%dx%d", targetW, targetH)
+	return computeClampedWindowGeometry(targetW, 760, 480, screenW, screenH)
 }
 
 func (g *guiController) bindResponsiveLayout() {
@@ -173,19 +167,19 @@ func (g *guiController) scheduleViewportResize() {
 }
 
 func (g *guiController) handleCanvasScrollbar(e *Event) {
-	if g.uiClosed.Load() || g.cfgCanvas == nil {
-		return
-	}
-	e.Args = NormalizeScrollbarArgs(e.Args)
-	e.Yview(g.cfgCanvas)
+	g.scrollCanvasScrollbar(e, g.cfgCanvas)
 }
 
 func (g *guiController) handleSimpleModelScrollbar(e *Event) {
-	if g.uiClosed.Load() || g.simpleModelCanvas == nil {
+	g.scrollCanvasScrollbar(e, g.simpleModelCanvas)
+}
+
+func (g *guiController) scrollCanvasScrollbar(e *Event, canvas *CanvasWidget) {
+	if g.uiClosed.Load() || canvas == nil {
 		return
 	}
 	e.Args = NormalizeScrollbarArgs(e.Args)
-	e.Yview(g.simpleModelCanvas)
+	e.Yview(canvas)
 }
 
 func (g *guiController) handleLogScrollSet(e *Event) {

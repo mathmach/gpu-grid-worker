@@ -16,19 +16,18 @@ func (e *Engine) SetUIMode(mode string) string {
 	parsed, err := nodecore.ParseWorkerUIMode(mode)
 	if err != nil {
 		e.mu.Lock()
-		cur := e.uiMode
+		cur := string(e.uiMode)
 		e.lastError = err.Error()
 		e.mu.Unlock()
 		e.notifyObservers()
 		return cur
 	}
-	resolved := string(parsed)
 	e.mu.Lock()
-	e.uiMode = resolved
+	e.uiMode = parsed
 	e.mu.Unlock()
 	e.persistConfig()
 	e.notifyObservers()
-	return resolved
+	return string(parsed)
 }
 
 func (e *Engine) ClearLogs() {
@@ -49,7 +48,7 @@ func (e *Engine) UnlinkAccount() error {
 	}
 	e.workerToken = ""
 	e.accountEmail = ""
-	e.lastCompletedAuthState = ""
+	e.auth.lastCompletedAuthState = ""
 	authCancel := e.clearPendingBrowserAuthLocked()
 	e.balance = 0
 	e.minObservedBalance = 0
@@ -92,7 +91,7 @@ func (e *Engine) StartSimple(ctx context.Context, modelMode string, selectedMode
 		return err
 	}
 
-	return e.startLocked(StartParams{
+	return e.startWithLifecycleLock(ctx, StartParams{
 		SelectedIDs:       chosenIDs,
 		ScheduleMode:      schedMode,
 		ModelMode:         resolvedMode,
@@ -147,9 +146,9 @@ func (e *Engine) requireAutopilotDeviceIDsLocked() ([]string, error) {
 
 func (e *Engine) resolveSimpleStartPreservedConfigLocked() ([]string, string, error) {
 	e.mu.Lock()
-	matched := matchExistingDeviceIDs(e.detectedGPUs, e.selectedIDs)
-	schedConfigured := e.scheduleConfigured
-	savedSched := strings.TrimSpace(e.scheduleMode)
+	_, matched := matchSelectedGPUs(e.detectedGPUs, e.selectedIDs)
+	schedConfigured := e.sched.scheduleConfigured
+	savedSched := strings.TrimSpace(string(e.sched.scheduleMode))
 	e.mu.Unlock()
 
 	chosenIDs := matched

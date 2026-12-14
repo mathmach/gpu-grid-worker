@@ -22,11 +22,12 @@ import (
 	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/workerconfig"
 	"github.com/mathmach/gpu-grid-worker/pkg/presentation/workerhttp"
 	"github.com/mathmach/gpu-grid-worker/pkg/protocol"
+	"github.com/mathmach/gpu-grid-worker/tests/integration/testkit"
 )
 
 type dialedTunnelSession struct {
 	wsURL string
-	sock  *fakeTunnelSocket
+	sock  *testkit.FakeTunnelSocket
 }
 
 type migrationTunnelDialer struct {
@@ -38,7 +39,7 @@ func newMigrationTunnelDialer() *migrationTunnelDialer {
 }
 
 func (d *migrationTunnelDialer) Dial(_ context.Context, wsURL string) (worker.TunnelSocket, error) {
-	sock := newFakeTunnelSocket()
+	sock := testkit.NewFakeTunnelSocket()
 	d.dialed <- dialedTunnelSession{wsURL: wsURL, sock: sock}
 	return sock, nil
 }
@@ -57,30 +58,35 @@ func signLocalIntegrationManifest(t *testing.T, priv ed25519.PrivateKey, version
 	return raw
 }
 
-func waitSocketHello(t *testing.T, sock *fakeTunnelSocket) protocol.ControlMsg {
+func waitSocketHello(t *testing.T, sock *testkit.FakeTunnelSocket) protocol.ControlMsg {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		for _, m := range sock.sentMessages() {
+	var found protocol.ControlMsg
+	testkit.WaitUntil(t, 2*time.Second, "worker hello control message", func() bool {
+		for _, m := range sock.SentMessages() {
 			if m.Type == protocol.ControlHello {
-				return m
+				found = m
+				return true
 			}
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("timed out waiting for worker hello control message")
-	return protocol.ControlMsg{}
+		return false
+	})
+	return found
 }
 
 func TestLiveReconnectDomainMigrationPreservesTokenAndPersistsBootstrapVersion(t *testing.T) {
 	dir := t.TempDir()
-	writeFakeRuntimeDir(t, dir)
+	testkit.WriteFakeRuntimeDir(t, dir)
 
 	priv := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x44}, ed25519.SeedSize))
 	pubHex := hex.EncodeToString(priv.Public().(ed25519.PublicKey))
 
+	gwV1 := httptest.NewServer(http.NotFoundHandler())
+	defer gwV1.Close()
+	gwV2 := httptest.NewServer(http.NotFoundHandler())
+	defer gwV2.Close()
+
 	var manifestVal atomic.Value
-	manifestVal.Store(signLocalIntegrationManifest(t, priv, 1, "http://127.0.0.1:18101"))
+	manifestVal.Store(signLocalIntegrationManifest(t, priv, 1, gwV1.URL))
 
 	mirrorSrv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) {
 		payload, _ := manifestVal.Load().([]byte)
@@ -93,7 +99,7 @@ func TestLiveReconnectDomainMigrationPreservesTokenAndPersistsBootstrapVersion(t
 
 	dialer := newMigrationTunnelDialer()
 	gwCli := cas.NewGatewayClient()
-	deps := baseTestDeps(dir, "")
+	deps := testkit.BaseWorkerDeps(dir, "")
 	deps.Boot.AllowInsecureWS = true
 	deps.Boot.ReconnectDelay = 25 * time.Millisecond
 	deps.Boot.BootstrapURLs = []string{mirrorSrv.URL + "/network.json"}
@@ -102,7 +108,7 @@ func TestLiveReconnectDomainMigrationPreservesTokenAndPersistsBootstrapVersion(t
 	deps.Boot.Devices = []string{"Vulkan0"}
 	deps.Bootstrap = gwCli
 	deps.Tunnel = dialer
-	deps.RPC = &fakeRPCSupervisor{}
+	deps.RPC = &testkit.FakeRPCSupervisor{}
 
 	eng := worker.NewEngine(deps)
 	defer eng.Shutdown()
@@ -112,33 +118,25 @@ func TestLiveReconnectDomainMigrationPreservesTokenAndPersistsBootstrapVersion(t
 	}
 	defer eng.Stop("migration_test_done")
 
-	var firstSess dialedTunnelSession
-	select {
-	case firstSess = <-dialer.dialed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for initial tunnel dial")
-	}
-	if firstSess.wsURL != "ws://127.0.0.1:18101/ws/worker" {
-		t.Fatalf("expected initial dial to ws://127.0.0.1:18101/ws/worker, got %q", firstSess.wsURL)
+	expectedV1WS := "ws://" + strings.TrimPrefix(gwV1.URL, "http://") + "/ws/worker"
+	firstSess := testkit.AwaitValue(t, dialer.dialed, 2*time.Second, "initial tunnel dial")
+	if firstSess.wsURL != expectedV1WS {
+		t.Fatalf("expected initial dial to %s, got %q", expectedV1WS, firstSess.wsURL)
 	}
 	firstHello := waitSocketHello(t, firstSess.sock)
 	if firstHello.WorkerToken != "wk_test_migration_999" {
 		t.Fatalf("expected initial hello to carry preserved token, got %q", firstHello.WorkerToken)
 	}
 
-	manifestVal.Store(signLocalIntegrationManifest(t, priv, 2, "http://127.0.0.1:18102"))
+	manifestVal.Store(signLocalIntegrationManifest(t, priv, 2, gwV2.URL))
 	if err := firstSess.sock.Close(); err != nil {
 		t.Fatalf("close first tunnel socket: %v", err)
 	}
 
-	var secondSess dialedTunnelSession
-	select {
-	case secondSess = <-dialer.dialed:
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for migrated reconnect tunnel dial")
-	}
-	if secondSess.wsURL != "ws://127.0.0.1:18102/ws/worker" {
-		t.Fatalf("expected migrated reconnect dial to ws://127.0.0.1:18102/ws/worker, got %q", secondSess.wsURL)
+	expectedV2WS := "ws://" + strings.TrimPrefix(gwV2.URL, "http://") + "/ws/worker"
+	secondSess := testkit.AwaitValue(t, dialer.dialed, 3*time.Second, "migrated reconnect tunnel dial")
+	if secondSess.wsURL != expectedV2WS {
+		t.Fatalf("expected migrated reconnect dial to %s, got %q", expectedV2WS, secondSess.wsURL)
 	}
 	secondHello := waitSocketHello(t, secondSess.sock)
 	if secondHello.WorkerToken != "wk_test_migration_999" {
@@ -150,7 +148,7 @@ func TestLiveReconnectDomainMigrationPreservesTokenAndPersistsBootstrapVersion(t
 	if err != nil || !exists {
 		t.Fatalf("LoadConfig failed: exists=%v err=%v", exists, err)
 	}
-	if persisted.GatewayURL != "http://127.0.0.1:18102" || persisted.BootstrapVersion != 2 || persisted.GatewayPinned || persisted.WorkerToken != "wk_test_migration_999" {
+	if string(persisted.GatewayURL) != gwV2.URL || persisted.BootstrapVersion != 2 || persisted.GatewayPinned || persisted.WorkerToken != "wk_test_migration_999" {
 		t.Fatalf("unexpected persisted config after live migration: %+v", persisted)
 	}
 }
@@ -174,7 +172,7 @@ func TestWorkerHTTPConfigGatewayPinnedPatchAndUnpinRefresh(t *testing.T) {
 	defer mirrorSrv.Close()
 
 	gwCli := cas.NewGatewayClient()
-	deps := baseTestDeps(dir, "")
+	deps := testkit.BaseWorkerDeps(dir, "")
 	deps.Boot.AllowInsecureWS = true
 	deps.Boot.BootstrapURLs = []string{mirrorSrv.URL + "/network.json"}
 	deps.Boot.BootstrapPublicKeys = []string{pubHex}
@@ -186,41 +184,24 @@ func TestWorkerHTTPConfigGatewayPinnedPatchAndUnpinRefresh(t *testing.T) {
 	silence := slog.New(slog.NewTextHandler(io.Discard, nil))
 	apiSrv := httptest.NewServer(workerhttp.NewHandler(eng, make(chan struct{}, 1), silence))
 	defer apiSrv.Close()
+	cli := testkit.NewTestHTTPClient(apiSrv, 5*time.Second)
 
-	patchPinReq, err := http.NewRequest(http.MethodPatch, apiSrv.URL+"/api/config", strings.NewReader(`{"gatewayUrl":"http://127.0.0.1:19999"}`))
-	if err != nil {
-		t.Fatalf("build PATCH /api/config: %v", err)
-	}
-	patchPinReq.Header.Set(workerhttp.LocalIPCAuthHeader, "1")
-	patchPinReq.Header.Set("Content-Type", "application/json")
-	pinResp, err := http.DefaultClient.Do(patchPinReq)
-	if err != nil {
-		t.Fatalf("PATCH /api/config pin: %v", err)
-	}
+	pinResp := testkit.DoJSONRequest(t, cli, http.MethodPatch, apiSrv.URL+"/api/config", `{"gatewayUrl":"http://127.0.0.1:19999"}`, map[string]string{
+		workerhttp.LocalIPCAuthHeader: "1",
+	})
 	var pinDoc map[string]any
 	decErr := json.NewDecoder(pinResp.Body).Decode(&pinDoc)
-	if closeErr := pinResp.Body.Close(); closeErr != nil {
-		t.Fatalf("close pinResp: %v", closeErr)
-	}
+	testkit.MustClose(t, pinResp.Body, "pinResp.Body")
 	if decErr != nil || pinResp.StatusCode != http.StatusOK || pinDoc["gatewayPinned"] != true {
 		t.Fatalf("expected gatewayPinned=true on manual gatewayUrl PATCH, status=%d err=%v body=%+v", pinResp.StatusCode, decErr, pinDoc)
 	}
 
-	patchUnpinReq, err := http.NewRequest(http.MethodPatch, apiSrv.URL+"/api/config", strings.NewReader(`{"gatewayPinned":false}`))
-	if err != nil {
-		t.Fatalf("build PATCH unpin: %v", err)
-	}
-	patchUnpinReq.Header.Set(workerhttp.LocalIPCAuthHeader, "1")
-	patchUnpinReq.Header.Set("Content-Type", "application/json")
-	unpinResp, err := http.DefaultClient.Do(patchUnpinReq)
-	if err != nil {
-		t.Fatalf("PATCH /api/config unpin: %v", err)
-	}
+	unpinResp := testkit.DoJSONRequest(t, cli, http.MethodPatch, apiSrv.URL+"/api/config", `{"gatewayPinned":false}`, map[string]string{
+		workerhttp.LocalIPCAuthHeader: "1",
+	})
 	var unpinDoc map[string]any
 	unpinDecErr := json.NewDecoder(unpinResp.Body).Decode(&unpinDoc)
-	if closeErr := unpinResp.Body.Close(); closeErr != nil {
-		t.Fatalf("close unpinResp: %v", closeErr)
-	}
+	testkit.MustClose(t, unpinResp.Body, "unpinResp.Body")
 	if unpinDecErr != nil || unpinResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK on unpin PATCH, status=%d err=%v", unpinResp.StatusCode, unpinDecErr)
 	}

@@ -83,15 +83,17 @@ func (r *fakeRPCSupervisor) stats() (int, int) {
 type fakeTunnelSocket struct {
 	mu      sync.Mutex
 	inbound chan []byte
-	sent    chan protocol.ControlMsg
+	sent    []protocol.ControlMsg
+	readIdx int
+	notify  chan struct{}
 	closed  chan struct{}
 	once    sync.Once
 }
 
 func newFakeTunnelSocket() *fakeTunnelSocket {
 	return &fakeTunnelSocket{
-		inbound: make(chan []byte, 8),
-		sent:    make(chan protocol.ControlMsg, 16),
+		inbound: make(chan []byte, 16),
+		notify:  make(chan struct{}, 1),
 		closed:  make(chan struct{}),
 	}
 }
@@ -115,12 +117,24 @@ func (s *fakeTunnelSocket) SendJSON(v any, _ time.Duration) error {
 		return err
 	}
 	s.mu.Lock()
+	s.sent = append(s.sent, msg)
+	s.mu.Unlock()
 	select {
-	case s.sent <- msg:
+	case s.notify <- struct{}{}:
 	default:
 	}
-	s.mu.Unlock()
 	return nil
+}
+
+func (s *fakeTunnelSocket) nextSent() (protocol.ControlMsg, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readIdx >= len(s.sent) {
+		return protocol.ControlMsg{}, false
+	}
+	msg := s.sent[s.readIdx]
+	s.readIdx++
+	return msg, true
 }
 
 func (s *fakeTunnelSocket) SendStreamChunk(_ uint32, _ []byte, _ time.Duration) error { return nil }
@@ -194,15 +208,23 @@ func (m *fakeModelCache) EnsureModelCached(_ context.Context, _, _, _, _, _ stri
 	return "/virtual/model.gguf", strings.Repeat("a", 64), nil
 }
 
-func waitControlType(t *testing.T, ch <-chan protocol.ControlMsg, wantType string) protocol.ControlMsg {
+func waitControlType(t *testing.T, sock *fakeTunnelSocket, wantType string) protocol.ControlMsg {
 	t.Helper()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
 	for {
-		select {
-		case msg := <-ch:
+		for {
+			msg, ok := sock.nextSent()
+			if !ok {
+				break
+			}
 			if msg.Type == wantType {
 				return msg
 			}
-		case <-time.After(40 * time.Millisecond):
+		}
+		select {
+		case <-sock.notify:
+		case <-deadline.C:
 			t.Fatalf("timed out waiting for control frame %q", wantType)
 		}
 	}
@@ -249,7 +271,7 @@ func TestValidateWorkerDownloadURLAndSoloControlURLGuard(t *testing.T) {
 	}
 	defer eng.Stop("test_cleanup")
 
-	waitControlType(t, sock.sent, protocol.ControlHello)
+	waitControlType(t, sock, protocol.ControlHello)
 
 	ssrfCtrl, mErr := json.Marshal(protocol.ControlMsg{
 		Type:             protocol.ControlConfigureSoloEngine,
@@ -263,18 +285,39 @@ func TestValidateWorkerDownloadURLAndSoloControlURLGuard(t *testing.T) {
 	}
 	sock.inbound <- ssrfCtrl
 
-	errFrame := waitControlType(t, sock.sent, protocol.ControlSoloEngineError)
+	errFrame := waitControlType(t, sock, protocol.ControlSoloEngineError)
 	if errFrame.PoolID != "pool-solo-1" || cache.calls != 0 {
 		t.Fatalf("expected SSRF solo download URL to be blocked before ModelCacheVerifier, frame=%+v cacheCalls=%d", errFrame, cache.calls)
 	}
 }
 
 func TestWorkerPauseResumeStateMachineAndIdleScheduleTransitions(t *testing.T) {
+	eng, sock, rpc, idleSensor := newPauseResumeTestEngine(t)
+	defer eng.Stop("test_cleanup")
+
+	waitControlType(t, sock, protocol.ControlHello)
+	if spawns, stops := rpc.stats(); spawns != 1 || stops != 0 {
+		t.Fatalf("expected 1 active RPC process after start, spawns=%d stops=%d", spawns, stops)
+	}
+
+	assertManualPauseTransition(t, eng, sock, rpc)
+	assertScheduleResumeTransition(t, eng, sock, rpc)
+
+	idleSensor.sec.Store(1)
+	eng.UpdateSchedule("idle", 60, nil)
+	autoPauseMsg := waitControlType(t, sock, protocol.ControlPauseState)
+	snapAutoPaused := eng.Snapshot()
+	if !autoPauseMsg.Paused || !snapAutoPaused.AutoPaused || snapAutoPaused.Status != "PAUSED" {
+		t.Fatalf("expected desktop activity (idle=1s < 5s) to trigger Smart Auto-Pause, msg=%+v snap=%+v", autoPauseMsg, snapAutoPaused)
+	}
+}
+
+func newPauseResumeTestEngine(t *testing.T) (*worker.Engine, *fakeTunnelSocket, *fakeRPCSupervisor, *fakeWorkerIdle) {
+	t.Helper()
 	sock := newFakeTunnelSocket()
 	rpc := &fakeRPCSupervisor{}
 	idleSensor := &fakeWorkerIdle{}
 	idleSensor.sec.Store(300)
-
 	eng := worker.NewEngine(worker.Dependencies{
 		Boot: worker.BootConfig{
 			GatewayURL: "https://grid.example.com",
@@ -292,42 +335,33 @@ func TestWorkerPauseResumeStateMachineAndIdleScheduleTransitions(t *testing.T) {
 		Loopback:    fakeLoopback{},
 		Logger:      slog.New(slog.NewJSONHandler(io.Discard, nil)),
 	})
-
 	if err := eng.Start(worker.StartParams{}); err != nil {
 		t.Fatalf("Engine.Start failed: %v", err)
 	}
-	defer eng.Stop("test_cleanup")
+	return eng, sock, rpc, idleSensor
+}
 
-	waitControlType(t, sock.sent, protocol.ControlHello)
-	spawns1, stops1 := rpc.stats()
-	if spawns1 != 1 || stops1 != 0 {
-		t.Fatalf("expected 1 active RPC process after start, spawns=%d stops=%d", spawns1, stops1)
-	}
-
+func assertManualPauseTransition(t *testing.T, eng *worker.Engine, sock *fakeTunnelSocket, rpc *fakeRPCSupervisor) {
+	t.Helper()
 	pausedTrue := true
 	eng.UpdateSchedule("", 0, &pausedTrue)
-	pauseMsg := waitControlType(t, sock.sent, protocol.ControlPauseState)
+	pauseMsg := waitControlType(t, sock, protocol.ControlPauseState)
 	snapPaused := eng.Snapshot()
 	spawnsDuringPause, stopsAfterPause := rpc.stats()
 	if !pauseMsg.Paused || !snapPaused.Paused || snapPaused.Status != "PAUSED" || snapPaused.SessionState != string(nodecore.WorkerPaused) || spawnsDuringPause != 1 || stopsAfterPause != 1 {
 		t.Fatalf("expected manual pause to stop RPC and transition to PAUSED, msg=%+v snap=%+v spawns=%d stops=%d", pauseMsg, snapPaused, spawnsDuringPause, stopsAfterPause)
 	}
+}
 
+func assertScheduleResumeTransition(t *testing.T, eng *worker.Engine, sock *fakeTunnelSocket, rpc *fakeRPCSupervisor) {
+	t.Helper()
 	pausedFalse := false
 	eng.UpdateSchedule("idle", 60, &pausedFalse)
-	resumeMsg := waitControlType(t, sock.sent, protocol.ControlPauseState)
+	resumeMsg := waitControlType(t, sock, protocol.ControlPauseState)
 	snapResumed := eng.Snapshot()
 	spawnsAfterResume, stopsAfterResume := rpc.stats()
 	if resumeMsg.Paused || snapResumed.Paused || snapResumed.Status != "CONNECTED" || snapResumed.SessionState != string(nodecore.WorkerIdle) || spawnsAfterResume != 2 || stopsAfterResume != 1 {
 		t.Fatalf("expected resume to respawn RPC and transition to CONNECTED/IDLE, msg=%+v snap=%+v spawns=%d stops=%d", resumeMsg, snapResumed, spawnsAfterResume, stopsAfterResume)
-	}
-
-	idleSensor.sec.Store(1)
-	eng.UpdateSchedule("idle", 60, nil)
-	autoPauseMsg := waitControlType(t, sock.sent, protocol.ControlPauseState)
-	snapAutoPaused := eng.Snapshot()
-	if !autoPauseMsg.Paused || !snapAutoPaused.AutoPaused || snapAutoPaused.Status != "PAUSED" {
-		t.Fatalf("expected desktop activity (idle=1s < 5s) to trigger Smart Auto-Pause, msg=%+v snap=%+v", autoPauseMsg, snapAutoPaused)
 	}
 }
 
@@ -397,7 +431,7 @@ func TestTransactionalApplySettingsRollbackAndRunningLockGuard(t *testing.T) {
 		t.Fatalf("Engine.Start failed: %v", err)
 	}
 	defer eng.Stop("test_cleanup")
-	waitControlType(t, sock.sent, protocol.ControlHello)
+	waitControlType(t, sock, protocol.ControlHello)
 
 	lockErr := eng.ApplySettings(worker.UpdateSettings{
 		GatewayURL:    "https://other.example.com",
@@ -459,7 +493,7 @@ func TestWorkerBootConfigSoloEngineBootTimeoutPropagatesToHealthProbe(t *testing
 		t.Fatalf("Engine.Start failed: %v", err)
 	}
 	defer eng.Stop("test_cleanup")
-	waitControlType(t, sock.sent, protocol.ControlHello)
+	waitControlType(t, sock, protocol.ControlHello)
 
 	cfgBytes, err := json.Marshal(protocol.ControlMsg{
 		Type:             protocol.ControlConfigureSoloEngine,
@@ -474,7 +508,7 @@ func TestWorkerBootConfigSoloEngineBootTimeoutPropagatesToHealthProbe(t *testing
 	}
 	sock.inbound <- cfgBytes
 
-	readyMsg := waitControlType(t, sock.sent, protocol.ControlSoloEngineReady)
+	readyMsg := waitControlType(t, sock, protocol.ControlSoloEngineReady)
 	if readyMsg.PoolID != "pool-solo-timeout" {
 		t.Fatalf("unexpected solo_engine_ready poolId: %+v", readyMsg)
 	}
@@ -485,5 +519,35 @@ func TestWorkerBootConfigSoloEngineBootTimeoutPropagatesToHealthProbe(t *testing
 		}
 	default:
 		t.Fatal("expected ProbeHTTPHealth to be invoked with configured SoloEngineBootTimeout deadline")
+	}
+}
+
+func TestExponentialReconnectBackoffWithBoundedCeiling(t *testing.T) {
+	b0 := worker.ComputeReconnectBackoff(20*time.Millisecond, 0)
+	if b0 < 20*time.Millisecond || b0 > 25*time.Millisecond {
+		t.Fatalf("expected attempt 0 in [20ms, 25ms], got %v", b0)
+	}
+
+	b2 := worker.ComputeReconnectBackoff(20*time.Millisecond, 2)
+	if b2 < 80*time.Millisecond || b2 > 100*time.Millisecond {
+		t.Fatalf("expected attempt 2 in [80ms, 100ms], got %v", b2)
+	}
+
+	capped := worker.ComputeReconnectBackoff(time.Second, 8)
+	if capped < worker.MaxReconnectDelay || capped > worker.MaxReconnectDelay+worker.MaxReconnectDelay/4 {
+		t.Fatalf("expected attempt 8 capped around 30s ceiling (+0..25%% jitter), got %v", capped)
+	}
+}
+
+func TestSelectedGPUsVRAMCalculation(t *testing.T) {
+	gpus := []protocol.GpuInfo{
+		{DeviceID: "Vulkan0", Name: "RTX 3060", VramTotalMiB: 12288, VramFreeMiB: 11800},
+		{DeviceID: "Vulkan1", Name: "RTX 4060", VramTotalMiB: 8192, VramFreeMiB: 7900},
+	}
+	if vram := worker.SelectedGPUsVRAM(gpus, []string{"Vulkan1"}); vram != 7900 {
+		t.Fatalf("expected 7900 MiB for Vulkan1, got %d", vram)
+	}
+	if both := worker.SelectedGPUsVRAM(gpus, []string{"Vulkan0", "Vulkan1"}); both != 19700 {
+		t.Fatalf("expected 19700 MiB for both GPUs, got %d", both)
 	}
 }

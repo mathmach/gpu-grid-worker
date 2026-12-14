@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/mathmach/gpu-grid-worker/pkg/domain/derr"
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/nodecore"
 	"github.com/mathmach/gpu-grid-worker/pkg/protocol"
 )
@@ -37,7 +38,7 @@ func resolveDownloadCandidate(rawURL, cdnBase string) string {
 
 func (e *Engine) snapshotDownloadPolicy() (gwURL, cdnBase, baseURL string, allowPlainHTTP bool, dataDir string) {
 	e.mu.Lock()
-	gwURL = e.gatewayURL
+	gwURL = string(e.gatewayURL)
 	cdnBase = e.cdnModelsBaseURL
 	allowInsecure := e.allowInsecureWS
 	dataDir = e.dataDir
@@ -109,10 +110,10 @@ func (e *Engine) validateModelControlURLs(ctrl protocol.ControlMsg) error {
 	return nil
 }
 
-func (e *Engine) newStagingDirName() string {
+func (e *Engine) newStagingDirName() (string, error) {
 	var rnd [6]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
-		return fmt.Sprintf("runtime-staging-%d", e.hostPID)
+		return "", derr.Wrap(derr.CodeInternal, 500, "failed to generate staging directory entropy", err)
 	}
-	return fmt.Sprintf("runtime-staging-%d-%s", e.hostPID, hex.EncodeToString(rnd[:]))
+	return fmt.Sprintf("runtime-staging-%d-%s", e.hostPID, hex.EncodeToString(rnd[:])), nil
 }

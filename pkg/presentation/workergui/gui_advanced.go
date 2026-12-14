@@ -74,7 +74,7 @@ func buildAdvancedConfigPane(ctx context.Context, ctrl *guiController, s worker.
 	GridColumnConfigure(ctrl.cfgInner, 0, Weight(1))
 	GridRowConfigure(ctrl.cfgInner, 0, Weight(1))
 	Place(ctrl.cfgInner.Window, X(0), Y(0))
-	ctrl.advCanvasState.winID = ctrl.cfgCanvas.CreateWindow(0, 0, Anchor("nw"), ItemWindow(ctrl.cfgShell.Window))
+	ctrl.cfgCanvas.CreateWindow(0, 0, Anchor("nw"), ItemWindow(ctrl.cfgShell.Window))
 	ctrl.advCanvasState.contentDirty = true
 
 	l := LabelsFor(ctrl.lang)

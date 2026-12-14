@@ -10,24 +10,16 @@ import (
 
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/nodecore"
 	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/engines"
+	"github.com/mathmach/gpu-grid-worker/tests/integration/testkit"
 )
 
 func TestEngineSubprocessHelper(t *testing.T) {
-	mode := extractHelperMode(os.Args)
+	mode := testkit.ExtractHelperMode(os.Args)
 	if mode == "sidecar-hold" {
 		holdTimer := time.NewTimer(30 * time.Second)
 		<-holdTimer.C
 		os.Exit(0)
 	}
-}
-
-func extractHelperMode(args []string) string {
-	for i := 0; i < len(args)-1; i++ {
-		if args[i] == "--" {
-			return args[i+1]
-		}
-	}
-	return ""
 }
 
 func TestRegistrySupportsStandardAndCustomBackends(t *testing.T) {
@@ -108,9 +100,5 @@ func TestSafetensorsSidecarSupervisionStopsCleanly(t *testing.T) {
 	}
 	t.Cleanup(proc.Stop)
 	proc.Stop()
-	select {
-	case <-proc.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected sidecar process stopped cleanly")
-	}
+	testkit.AwaitSignal(t, proc.Done(), 2*time.Second, "sidecar process stop")
 }

@@ -2,8 +2,6 @@ package llama
 
 import (
 	"context"
-	"io/fs"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -11,6 +9,7 @@ import (
 
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/derr"
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/nodecore"
+	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/cas"
 	"github.com/mathmach/gpu-grid-worker/pkg/protocol"
 )
 
@@ -36,52 +35,48 @@ type SoloLaunchSpec struct {
 }
 
 type LocalSoloRunner struct {
-	bootBreaker    *PoolBootCircuitBreaker
-	baseEnv        []string
-	startupTimeout time.Duration
+	*BaseServerRunner
 }
 
 func NewLocalSoloRunner() *LocalSoloRunner {
 	return &LocalSoloRunner{
-		bootBreaker:    NewPoolBootCircuitBreaker(3, 30*time.Second),
-		startupTimeout: defaultSoloStartupTimeout,
+		BaseServerRunner: NewBaseServerRunner(defaultSoloStartupTimeout),
 	}
 }
 
 func (r *LocalSoloRunner) WithBootBreaker(cb *PoolBootCircuitBreaker) *LocalSoloRunner {
-	r.bootBreaker = cb
+	if r != nil {
+		r.SetBootBreaker(cb)
+	}
 	return r
 }
 
 func (r *LocalSoloRunner) WithBaseEnv(env []string) *LocalSoloRunner {
-	if len(env) == 0 {
-		r.baseEnv = nil
-		return r
+	if r != nil {
+		r.SetBaseEnv(env)
 	}
-	r.baseEnv = append([]string(nil), env...)
 	return r
 }
 
 func (r *LocalSoloRunner) WithStartupTimeout(timeout time.Duration) *LocalSoloRunner {
-	if timeout > 0 {
-		r.startupTimeout = timeout
+	if r != nil {
+		r.SetStartupTimeout(timeout)
 	}
 	return r
 }
 
 func (r *LocalSoloRunner) SupportedBackends(runtimeDir string) []string {
-	if FindExecutableRecursive(runtimeDir, llamaBinaryFileName()) != "" {
-		return []string{
-			string(nodecore.BackendLlamaLocal),
-			string(nodecore.BackendAudioLocal),
-			string(nodecore.BackendOmniLocal),
-		}
-	}
-	return nil
+	return r.SupportedBackendsForBinary(
+		runtimeDir,
+		nodecore.LlamaServerBinaryName(runtime.GOOS),
+		nodecore.BackendLlamaLocal,
+		nodecore.BackendAudioLocal,
+		nodecore.BackendOmniLocal,
+	)
 }
 
 func (r *LocalSoloRunner) SpawnSoloServer(ctx context.Context, spec SoloLaunchSpec) (*SupervisedProcess, error) {
-	binPath := FindExecutableRecursive(spec.RuntimeDir, llamaBinaryFileName())
+	binPath := FindExecutableRecursive(spec.RuntimeDir, nodecore.LlamaServerBinaryName(runtime.GOOS))
 	if binPath == "" {
 		return nil, derr.New(derr.CodeUpstreamFailure, 502, "llama-server binary not found in worker runtime", nil)
 	}
@@ -89,25 +84,11 @@ func (r *LocalSoloRunner) SpawnSoloServer(ctx context.Context, spec SoloLaunchSp
 	if probeSpec.ListenPort <= 0 {
 		probeSpec.ListenPort = 1
 	}
-	_, bootBackend, err := buildSoloOrLeaderMeshArgs(probeSpec)
+	_, bootBackend, err := BuildLlamaLaunchArgs(ToPoolLaunchSpec(probeSpec))
 	if err != nil {
 		return nil, err
 	}
-
-	var breaker *PoolBootCircuitBreaker
-	var baseEnv []string
-	timeout := defaultSoloStartupTimeout
-	if r != nil {
-		breaker = r.bootBreaker
-		baseEnv = r.baseEnv
-		if r.startupTimeout > 0 {
-			timeout = r.startupTimeout
-		}
-	}
-	if spec.StartupTimeout > 0 {
-		timeout = spec.StartupTimeout
-	}
-
+	timeout := r.ResolveTimeout(spec.StartupTimeout)
 	proc, _, err := LaunchLocalHTTPSubprocess(ctx, LocalHTTPLaunchSpec{
 		BinaryPath: binPath,
 		WorkDir:    filepath.Dir(binPath),
@@ -115,11 +96,11 @@ func (r *LocalSoloRunner) SpawnSoloServer(ctx context.Context, spec SoloLaunchSp
 		BuildArgs: func(port int) ([]string, error) {
 			attempt := spec
 			attempt.ListenPort = port
-			args, _, bErr := buildSoloOrLeaderMeshArgs(attempt)
+			args, _, bErr := BuildLlamaLaunchArgs(ToPoolLaunchSpec(attempt))
 			return args, bErr
 		},
-		BaseEnv:        baseEnv,
-		BootBreaker:    breaker,
+		BaseEnv:        r.BaseEnv(),
+		BootBreaker:    r.BootBreaker(),
 		ModelKey:       spec.ModelPath,
 		Port:           spec.ListenPort,
 		Readiness:      ReadinessHTTPHealth,
@@ -130,52 +111,70 @@ func (r *LocalSoloRunner) SpawnSoloServer(ctx context.Context, spec SoloLaunchSp
 	return proc, err
 }
 
-func buildSoloOrLeaderMeshArgs(spec SoloLaunchSpec) ([]string, nodecore.EngineBackend, error) {
+func ToPoolLaunchSpec(spec SoloLaunchSpec) nodecore.PoolLaunchSpec {
 	devices, weights, totalVRAM := ExtractSoloGPUConfig(spec.GPUs)
 	if spec.PoolVRAMMiB > totalVRAM {
 		totalVRAM = spec.PoolVRAMMiB
 	}
-	normTask, err := nodecore.ParseModelTask(spec.Task)
-	if err != nil {
-		return nil, "", err
-	}
 	mmprojPath := resolveSoloComponentPath(spec.MMProjPath, spec.ComponentPaths, nodecore.RoleMMProj)
 	vocoderPath := resolveSoloComponentPath(spec.VocoderPath, spec.ComponentPaths, nodecore.RoleVocoder)
-	builder := NewLlamaServerBuilder().
-		WithModel(spec.ModelPath).
-		WithMMProj(mmprojPath).
-		WithVocoder(vocoderPath).
-		WithEmbeddings(normTask == nodecore.TaskEmbeddings).
-		WithReranking(normTask == nodecore.TaskRerank).
-		WithParallel(max(1, spec.ParallelSlots)).
-		WithContextWindow(spec.ContextLength, totalVRAM).
-		WithBind("127.0.0.1", spec.ListenPort)
-
+	normTask, err := nodecore.ParseModelTask(spec.Task)
+	if err != nil {
+		normTask = nodecore.ModelTask(strings.TrimSpace(spec.Task))
+	}
+	components := soloComponentSlice(spec.ComponentPaths)
+	out := nodecore.PoolLaunchSpec{
+		ModelPath:     spec.ModelPath,
+		MMProjPath:    mmprojPath,
+		VocoderPath:   vocoderPath,
+		Components:    components,
+		Task:          normTask,
+		Embeddings:    normTask == nodecore.TaskEmbeddings,
+		Reranking:     normTask == nodecore.TaskRerank,
+		ParallelSlots: max(1, spec.ParallelSlots),
+		ContextLength: spec.ContextLength,
+		TargetVRAMMiB: totalVRAM,
+		ListenPort:    spec.ListenPort,
+	}
 	if len(spec.RPCEndpoints) > 0 {
 		totalGPUs := max(len(spec.RPCEndpoints), spec.TotalGPUs)
 		var meshWeights []int
 		if len(spec.TensorWeights) == totalGPUs {
 			meshWeights = spec.TensorWeights
 		}
-		args, err := builder.
-			WithMode(nodecore.PoolModeMesh).
-			WithRPCEndpoints(spec.RPCEndpoints).
-			WithRPCDevices(resolveMeshRPCDevices(nil, totalGPUs)).
-			WithTensorSplit(meshWeights).
-			BuildArgs()
-		return args, nodecore.BackendLlamaRPC, err
+		out.Mode = nodecore.PoolModeMesh
+		out.Backend = nodecore.BackendLlamaRPC
+		out.TotalGPUs = totalGPUs
+		out.RPCEndpoints = append([]string(nil), spec.RPCEndpoints...)
+		out.TensorWeights = meshWeights
+		return out
 	}
-
 	soloBackend := nodecore.BackendLlamaLocal
 	if parsed, parseErr := nodecore.ParseEngineBackend(spec.TargetBackend); parseErr == nil {
-		soloBackend = resolveSoloBackendLabel(parsed)
+		soloBackend = ResolveSoloBackendLabel(parsed)
 	}
-	args, err := builder.
-		WithMode(nodecore.PoolModeSolo).
-		WithLocalDevices(devices).
-		WithTensorSplit(weights).
-		BuildArgs()
-	return args, soloBackend, err
+	out.Mode = nodecore.PoolModeSolo
+	out.Backend = soloBackend
+	out.Devices = devices
+	out.TotalGPUs = max(len(devices), spec.TotalGPUs)
+	out.TensorWeights = weights
+	return out
+}
+
+func soloComponentSlice(compMap map[string]string) []nodecore.BundleComponent {
+	if len(compMap) == 0 {
+		return nil
+	}
+	out := make([]nodecore.BundleComponent, 0, len(compMap))
+	for role, path := range compMap {
+		if clean := strings.TrimSpace(path); clean != "" {
+			out = append(out, nodecore.BundleComponent{
+				Role:     nodecore.ComponentRole(role),
+				FilePath: clean,
+			})
+		}
+	}
+	return out
 }
 
 func resolveSoloComponentPath(explicit string, compMap map[string]string, role nodecore.ComponentRole) string {
@@ -241,34 +240,6 @@ func parseVulkanDeviceIndex(raw string) (string, bool) {
 	return clean, true
 }
 
-func llamaBinaryFileName() string {
-	if runtime.GOOS == "windows" {
-		return "llama-server.exe"
-	}
-	return "llama-server"
-}
-
 func FindExecutableRecursive(rootDir, targetName string) string {
-	cleanRoot := strings.TrimSpace(rootDir)
-	if cleanRoot == "" {
-		return ""
-	}
-	direct := filepath.Join(cleanRoot, targetName)
-	if st, err := os.Stat(direct); err == nil && !st.IsDir() {
-		return direct
-	}
-	var found string
-	if walkErr := filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if !d.IsDir() && strings.EqualFold(d.Name(), targetName) {
-			found = path
-			return fs.SkipAll
-		}
-		return nil
-	}); walkErr != nil {
-		return ""
-	}
-	return found
+	return cas.FindExecutableRecursive(rootDir, targetName)
 }

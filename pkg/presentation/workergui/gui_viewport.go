@@ -12,7 +12,6 @@ import (
 const desktopTaskbarReservePx = 56
 
 type canvasViewportState struct {
-	winID            string
 	measureTimerID   string
 	lastAppliedW     int
 	lastViewportH    int

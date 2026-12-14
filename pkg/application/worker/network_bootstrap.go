@@ -22,8 +22,8 @@ type bootstrapFetchResult struct {
 }
 
 func (e *Engine) initBootstrapConfig(boot BootConfig) {
-	e.bootstrapPubKeys = resolveBootTrustedKeys(boot.BootstrapPublicKeys)
-	e.bootstrapURLs = resolveBootDiscoveryURLs(boot.BootstrapURLs, e.allowInsecureWS, e.bootstrap != nil)
+	e.boot.bootstrapPubKeys = resolveBootTrustedKeys(boot.BootstrapPublicKeys)
+	e.boot.bootstrapURLs = resolveBootDiscoveryURLs(boot.BootstrapURLs, e.allowInsecureWS, e.boot.bootstrap != nil)
 }
 
 func resolveBootTrustedKeys(configured []string) []string {
@@ -47,14 +47,14 @@ func resolveBootDiscoveryURLs(configured []string, allowLocal, hasPort bool) []s
 }
 
 func (e *Engine) RefreshNetworkBootstrap(ctx context.Context) (string, bool) {
-	if e.bootstrap == nil {
+	if e.boot.bootstrap == nil {
 		return e.currentGatewayURL(), false
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	e.bootstrapMu.Lock()
-	defer e.bootstrapMu.Unlock()
+	e.boot.bootstrapMu.Lock()
+	defer e.boot.bootstrapMu.Unlock()
 
 	curGW, candidates, opts, skip := e.prepareBootstrapRefresh()
 	if skip || len(candidates) == 0 {
@@ -72,19 +72,19 @@ func (e *Engine) prepareBootstrapRefresh() (string, []string, nodecore.VerifyBoo
 	defer e.mu.Unlock()
 
 	if e.bootGatewayPinned || e.gatewayPinned {
-		return e.gatewayURL, nil, nodecore.VerifyBootstrapOptions{}, true
+		return string(e.gatewayURL), nil, nodecore.VerifyBootstrapOptions{}, true
 	}
 	opts := nodecore.VerifyBootstrapOptions{
-		TrustedPublicKeys: append([]string(nil), e.bootstrapPubKeys...),
-		MinVersion:        e.bootstrapVersion,
+		TrustedPublicKeys: append([]string(nil), e.boot.bootstrapPubKeys...),
+		MinVersion:        e.boot.bootstrapVersion,
 		Now:               time.Now().UTC(),
 		AllowLocalTargets: e.allowInsecureWS,
 	}
-	return e.gatewayURL, e.buildBootstrapCandidateURLsLocked(), opts, false
+	return string(e.gatewayURL), e.buildBootstrapCandidateURLsLocked(), opts, false
 }
 
 func (e *Engine) buildBootstrapCandidateURLsLocked() []string {
-	seen := make(map[string]bool, 1+len(e.discoveredBootstrapURLs)+len(e.bootstrapURLs))
+	seen := make(map[string]bool, 1+len(e.boot.discoveredBootstrapURLs)+len(e.boot.bootstrapURLs))
 	var out []string
 	appendUnique := func(u string) {
 		if u != "" && !seen[u] && len(out) < nodecore.MaxNetworkBootstrapMirrors+1 {
@@ -92,13 +92,13 @@ func (e *Engine) buildBootstrapCandidateURLsLocked() []string {
 			out = append(out, u)
 		}
 	}
-	if canProbeGatewayWellKnown(e.gatewayURL, e.allowInsecureWS) {
-		appendUnique(strings.TrimRight(e.gatewayURL, "/") + nodecore.WellKnownNetworkBootstrapPath)
+	if canProbeGatewayWellKnown(string(e.gatewayURL), e.allowInsecureWS) {
+		appendUnique(strings.TrimRight(string(e.gatewayURL), "/") + nodecore.WellKnownNetworkBootstrapPath)
 	}
-	for _, u := range e.discoveredBootstrapURLs {
+	for _, u := range e.boot.discoveredBootstrapURLs {
 		appendUnique(u)
 	}
-	for _, u := range e.bootstrapURLs {
+	for _, u := range e.boot.bootstrapURLs {
 		appendUnique(u)
 	}
 	return out
@@ -155,7 +155,7 @@ func (e *Engine) fetchSingleBootstrapCandidate(
 	targetURL string,
 	opts nodecore.VerifyBootstrapOptions,
 ) bootstrapFetchResult {
-	raw, err := e.bootstrap.FetchNetworkBootstrap(ctx, targetURL)
+	raw, err := e.boot.bootstrap.FetchNetworkBootstrap(ctx, targetURL)
 	if err != nil {
 		e.logger.Debug("network_bootstrap_fetch_failed", "url", targetURL, "error", err.Error())
 		return bootstrapFetchResult{}
@@ -170,22 +170,22 @@ func (e *Engine) fetchSingleBootstrapCandidate(
 
 func (e *Engine) commitBootstrapManifest(best nodecore.NetworkBootstrapManifest) (string, bool) {
 	e.mu.Lock()
-	if e.bootGatewayPinned || e.gatewayPinned || best.Version < e.bootstrapVersion {
-		cur := e.gatewayURL
+	if e.bootGatewayPinned || e.gatewayPinned || best.Version < e.boot.bootstrapVersion {
+		cur := string(e.gatewayURL)
 		e.mu.Unlock()
 		return cur, false
 	}
-	urlChanged := best.GatewayURL != e.gatewayURL
-	verAdvanced := best.Version > e.bootstrapVersion
-	mirrorsChanged := len(best.BootstrapURLs) > 0 && !slices.Equal(best.BootstrapURLs, e.discoveredBootstrapURLs)
+	urlChanged := best.GatewayURL != string(e.gatewayURL)
+	verAdvanced := best.Version > e.boot.bootstrapVersion
+	mirrorsChanged := len(best.BootstrapURLs) > 0 && !slices.Equal(best.BootstrapURLs, e.boot.discoveredBootstrapURLs)
 	changed := urlChanged || verAdvanced || mirrorsChanged
 
-	e.gatewayURL = best.GatewayURL
-	e.bootstrapVersion = best.Version
+	e.gatewayURL = nodecore.GatewayURL(best.GatewayURL)
+	e.boot.bootstrapVersion = best.Version
 	if len(best.BootstrapURLs) > 0 {
-		e.discoveredBootstrapURLs = append([]string(nil), best.BootstrapURLs...)
+		e.boot.discoveredBootstrapURLs = append([]string(nil), best.BootstrapURLs...)
 	}
-	resolvedGW := e.gatewayURL
+	resolvedGW := string(e.gatewayURL)
 	e.mu.Unlock()
 
 	if !changed {

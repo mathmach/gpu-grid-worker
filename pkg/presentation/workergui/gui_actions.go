@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/mathmach/gpu-grid-worker/pkg/application/worker"
+	"github.com/mathmach/gpu-grid-worker/pkg/domain/nodecore"
 	. "modernc.org/tk9.0"
 )
 
@@ -37,7 +38,7 @@ func isActiveAutoPreDownloadSnapshot(s worker.StatusSnapshot) bool {
 }
 
 func isPauseDrainingSnapshot(s worker.StatusSnapshot) bool {
-	return s.PauseDraining || strings.EqualFold(strings.TrimSpace(s.Status), worker.StatusPauseDraining)
+	return nodecore.IsPauseDrainingStatus(s.PauseDraining, s.Status)
 }
 
 func resolveBannerPauseReason(lang, raw string) string {

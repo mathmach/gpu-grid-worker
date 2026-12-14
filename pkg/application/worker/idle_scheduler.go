@@ -40,24 +40,21 @@ func resolveIdleStatus(scheduleMode string, idleSec int) string {
 }
 
 func (e *Engine) effectivePauseLocked() (bool, string) {
-	if e.manualPaused {
+	if e.sched.manualPaused {
 		return true, "Paused manually by provider"
 	}
-	if e.scheduleMode == string(nodecore.ScheduleIdle) && e.autoPaused {
+	if e.sched.scheduleMode == nodecore.ScheduleIdle && e.sched.autoPaused {
 		return true, "Smart Auto-Pause: local desktop activity detected"
 	}
 	return false, ""
 }
 
 func (e *Engine) setInitialAutoPauseFromIdleLocked(idleNow int) {
-	e.autoPaused = e.scheduleMode == string(nodecore.ScheduleIdle) && idleNow >= 0 && idleNow < e.idleThresholdSec
+	e.sched.autoPaused = e.sched.scheduleMode == nodecore.ScheduleIdle && idleNow >= 0 && idleNow < e.sched.idleThresholdSec
 }
 
 func (e *Engine) UpdateSchedule(mode string, idleThresholdSec int, manualPaused *bool) {
-	e.settingsMu.Lock()
-	defer e.settingsMu.Unlock()
-
-	var parsedMode string
+	var parsedMode nodecore.WorkerScheduleMode
 	if strings.TrimSpace(mode) != "" {
 		sched, err := nodecore.ParseIdleMode(mode)
 		if err != nil {
@@ -65,21 +62,47 @@ func (e *Engine) UpdateSchedule(mode string, idleThresholdSec int, manualPaused 
 			e.logger.Warn("worker_schedule_mode_invalid", "mode", mode, "error", err.Error())
 			return
 		}
-		parsedMode = string(sched)
+		parsedMode = sched
 	}
 
-	e.pauseMu.Lock()
-	defer e.pauseMu.Unlock()
-
 	idleNow := e.sampleIdleSeconds()
-	plan := e.applyScheduleMutation(parsedMode, idleThresholdSec, manualPaused, idleNow)
+	plan, cfg := e.commitScheduleMutation(parsedMode, idleThresholdSec, manualPaused, idleNow)
 
-	e.persistConfig()
+	if err := e.saveConfigSync(cfg); err != nil {
+		e.logger.Warn("worker_config_write_failed", "error", err.Error())
+	}
 	e.notifyObservers()
 	if plan.logUnavailable {
 		e.logIdleBackendUnavailable()
 	}
 	e.executePauseTransition(plan, false)
+}
+
+func (e *Engine) commitScheduleMutation(parsedMode nodecore.WorkerScheduleMode, idleThresholdSec int, manualPaused *bool, idleNow int) (pauseTransitionPlan, PersistedConfig) {
+	e.settingsMu.Lock()
+	defer e.settingsMu.Unlock()
+	e.sched.pauseMu.Lock()
+	defer e.sched.pauseMu.Unlock()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	prevPaused, _ := e.effectivePauseLocked()
+	wasDraining := e.sched.pauseDraining
+	e.idleSeconds = idleNow
+	if parsedMode != "" {
+		e.sched.scheduleMode = parsedMode
+		e.sched.scheduleConfigured = true
+	}
+	if idleThresholdSec > 0 {
+		e.sched.idleThresholdSec = ClampIdleThreshold(idleThresholdSec)
+	}
+	if manualPaused != nil {
+		e.sched.manualPaused = *manualPaused
+	}
+	e.updateAutoPauseFromIdleLocked(idleNow)
+	logUnavail := e.updateIdleStatusLocked(idleNow)
+	e.cfgCommitGen++
+	return e.buildPauseTransitionPlanLocked(prevPaused, wasDraining, logUnavail), e.buildPersistedConfigLocked()
 }
 
 func (e *Engine) buildCommittedSchedulePlan(prevPaused, wasDraining bool, idleNow int) pauseTransitionPlan {
@@ -92,22 +115,22 @@ func (e *Engine) buildCommittedSchedulePlan(prevPaused, wasDraining bool, idleNo
 	return e.buildPauseTransitionPlanLocked(prevPaused, wasDraining, logUnavail)
 }
 
-func (e *Engine) applyScheduleMutation(parsedMode string, idleThresholdSec int, manualPaused *bool, idleNow int) pauseTransitionPlan {
+func (e *Engine) applyScheduleMutation(parsedMode nodecore.WorkerScheduleMode, idleThresholdSec int, manualPaused *bool, idleNow int) pauseTransitionPlan {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	prevPaused, _ := e.effectivePauseLocked()
-	wasDraining := e.pauseDraining
+	wasDraining := e.sched.pauseDraining
 	e.idleSeconds = idleNow
 	if parsedMode != "" {
-		e.scheduleMode = parsedMode
-		e.scheduleConfigured = true
+		e.sched.scheduleMode = parsedMode
+		e.sched.scheduleConfigured = true
 	}
 	if idleThresholdSec > 0 {
-		e.idleThresholdSec = ClampIdleThreshold(idleThresholdSec)
+		e.sched.idleThresholdSec = ClampIdleThreshold(idleThresholdSec)
 	}
 	if manualPaused != nil {
-		e.manualPaused = *manualPaused
+		e.sched.manualPaused = *manualPaused
 	}
 	e.updateAutoPauseFromIdleLocked(idleNow)
 	logUnavail := e.updateIdleStatusLocked(idleNow)
@@ -116,31 +139,31 @@ func (e *Engine) applyScheduleMutation(parsedMode string, idleThresholdSec int, 
 }
 
 func (e *Engine) updateAutoPauseFromIdleLocked(idleNow int) {
-	if e.scheduleMode == string(nodecore.ScheduleAlways) {
-		e.autoPaused = false
+	if e.sched.scheduleMode == nodecore.ScheduleAlways {
+		e.sched.autoPaused = false
 		return
 	}
 	if idleNow < 0 {
 		return
 	}
 	if idleNow < 5 {
-		e.autoPaused = true
-	} else if idleNow >= e.idleThresholdSec {
-		e.autoPaused = false
+		e.sched.autoPaused = true
+	} else if idleNow >= e.sched.idleThresholdSec {
+		e.sched.autoPaused = false
 	}
 }
 
 func (e *Engine) updateIdleStatusLocked(idleNow int) bool {
-	next := resolveIdleStatus(e.scheduleMode, idleNow)
-	e.idleStatus = next
+	next := resolveIdleStatus(string(e.sched.scheduleMode), idleNow)
+	e.sched.idleStatus = next
 	if next == IdleStatusBackendUnavailable {
-		if !e.idleUnavailableLogged {
-			e.idleUnavailableLogged = true
+		if !e.sched.idleUnavailableLogged {
+			e.sched.idleUnavailableLogged = true
 			return true
 		}
 		return false
 	}
-	e.idleUnavailableLogged = false
+	e.sched.idleUnavailableLogged = false
 	return false
 }
 
@@ -151,7 +174,7 @@ func (e *Engine) logIdleBackendUnavailable() {
 
 func (e *Engine) buildPauseTransitionPlanLocked(prevPaused, wasDraining, logUnavail bool) pauseTransitionPlan {
 	paused, reason := e.effectivePauseLocked()
-	ts := e.activeStreams
+	ts := e.tunnelCoord.activeStreams
 	activeCnt := ts.activeBusyCount(rpcStreamIdleCutoff)
 
 	plan := pauseTransitionPlan{
@@ -161,11 +184,11 @@ func (e *Engine) buildPauseTransitionPlanLocked(prevPaused, wasDraining, logUnav
 		paused:         paused,
 		streams:        ts,
 		reason:         reason,
-		scheduleMode:   e.scheduleMode,
+		scheduleMode:   string(e.sched.scheduleMode),
 		backends:       e.effectiveBackendsLocked(),
 		runCtx:         e.runCtx,
-		sendFn:         e.activeSendJSON,
-		drainTimeout:   e.pauseDrainTimeout,
+		sendFn:         e.tunnelCoord.activeSendJSON,
+		drainTimeout:   e.sched.pauseDrainTimeout,
 		logUnavailable: logUnavail,
 	}
 
@@ -181,13 +204,13 @@ func (e *Engine) buildPauseTransitionPlanLocked(prevPaused, wasDraining, logUnav
 	if activeCnt > 0 && e.runCtx != nil {
 		e.cancelPauseDrainLocked()
 		drainCtx, drainCancel := context.WithCancel(e.runCtx)
-		e.drainCancel = drainCancel
-		e.drainGen++
-		e.pauseDraining = true
+		e.sched.drainCancel = drainCancel
+		e.sched.drainGen++
+		e.sched.pauseDraining = true
 		e.status = StatusPauseDraining
 		e.advanceSessionStateLocked(nodecore.WorkerPauseDraining)
 		plan.draining = true
-		plan.drainGen = e.drainGen
+		plan.drainGen = e.sched.drainGen
 		plan.drainCtx = drainCtx
 		return plan
 	}
@@ -202,7 +225,7 @@ func (e *Engine) applyUnpausedFieldsLocked() {
 		e.advanceSessionStateLocked(nodecore.WorkerIdle)
 	}
 	if e.status == "PAUSED" || e.status == StatusPauseDraining {
-		if e.activeSendJSON != nil {
+		if e.tunnelCoord.activeSendJSON != nil {
 			e.status = "CONNECTED"
 		} else {
 			e.status = "STARTING"
@@ -211,16 +234,16 @@ func (e *Engine) applyUnpausedFieldsLocked() {
 }
 
 func (e *Engine) cancelPauseDrainLocked() {
-	if e.drainCancel != nil {
-		e.drainCancel()
-		e.drainCancel = nil
+	if e.sched.drainCancel != nil {
+		e.sched.drainCancel()
+		e.sched.drainCancel = nil
 	}
-	e.pauseDraining = false
-	e.drainGen++
+	e.sched.pauseDraining = false
+	e.sched.drainGen++
 }
 
 func (e *Engine) applyPausedFieldsLocked() {
-	e.pauseDraining = false
+	e.sched.pauseDraining = false
 	e.status = "PAUSED"
 	e.advanceSessionStateLocked(nodecore.WorkerPaused)
 	e.poolID = ""
@@ -280,19 +303,7 @@ func (e *Engine) finishPauseDrain(plan pauseTransitionPlan) {
 		return
 	}
 
-	e.pauseMu.Lock()
-	defer e.pauseMu.Unlock()
-
-	e.mu.Lock()
-	paused, _ := e.effectivePauseLocked()
-	stillCurrent := e.running && paused && e.drainGen == plan.drainGen
-	if stillCurrent {
-		e.drainCancel = nil
-		e.applyPausedFieldsLocked()
-	}
-	sendFn := e.activeSendJSON
-	e.mu.Unlock()
-
+	stillCurrent, sendFn := e.commitFinishedPauseDrain(plan.drainGen)
 	if !stillCurrent {
 		return
 	}
@@ -309,6 +320,21 @@ func (e *Engine) finishPauseDrain(plan pauseTransitionPlan) {
 	}
 	e.releaseLocalGPUForPause()
 	e.addLog("Graceful pause drain complete -> PAUSED (%s) | GPU VRAM released (0 MiB).", plan.reason)
+}
+
+func (e *Engine) commitFinishedPauseDrain(drainGen uint64) (bool, func(protocol.ControlMsg) error) {
+	e.sched.pauseMu.Lock()
+	defer e.sched.pauseMu.Unlock()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	paused, _ := e.effectivePauseLocked()
+	stillCurrent := e.running && paused && e.sched.drainGen == drainGen
+	if stillCurrent {
+		e.sched.drainCancel = nil
+		e.applyPausedFieldsLocked()
+	}
+	return stillCurrent, e.tunnelCoord.activeSendJSON
 }
 
 func (e *Engine) executeImmediatePause(plan pauseTransitionPlan, fromIdleTick bool) {
@@ -385,7 +411,7 @@ func (e *Engine) sendPauseStateFrame(plan pauseTransitionPlan) {
 }
 
 func (e *Engine) runIdleMonitor(ctx context.Context) {
-	interval := e.idlePollInterval
+	interval := e.sched.idlePollInterval
 	if interval <= 0 {
 		interval = 2 * time.Second
 	}
@@ -403,11 +429,11 @@ func (e *Engine) runIdleMonitor(ctx context.Context) {
 }
 
 func (e *Engine) evaluateIdleTick(ctx context.Context) {
-	e.pauseMu.Lock()
-	defer e.pauseMu.Unlock()
-
 	idleSec := e.sampleIdleSeconds()
+	e.sched.pauseMu.Lock()
 	plan, transitioned := e.computeIdleTickTransition(ctx, idleSec)
+	e.sched.pauseMu.Unlock()
+
 	if plan.logUnavailable {
 		e.logIdleBackendUnavailable()
 		e.notifyObservers()
@@ -425,16 +451,16 @@ func (e *Engine) computeIdleTickTransition(ctx context.Context, idleSec int) (pa
 
 	e.idleSeconds = idleSec
 	logUnavail := e.updateIdleStatusLocked(idleSec)
-	if e.scheduleMode != string(nodecore.ScheduleIdle) || idleSec < 0 {
+	if e.sched.scheduleMode != nodecore.ScheduleIdle || idleSec < 0 {
 		return pauseTransitionPlan{logUnavailable: logUnavail}, false
 	}
 
 	prevPaused, _ := e.effectivePauseLocked()
-	wasDraining := e.pauseDraining
-	if !e.autoPaused && idleSec < 5 {
-		e.autoPaused = true
-	} else if e.autoPaused && idleSec >= e.idleThresholdSec {
-		e.autoPaused = false
+	wasDraining := e.sched.pauseDraining
+	if !e.sched.autoPaused && idleSec < 5 {
+		e.sched.autoPaused = true
+	} else if e.sched.autoPaused && idleSec >= e.sched.idleThresholdSec {
+		e.sched.autoPaused = false
 	}
 	nowPaused, _ := e.effectivePauseLocked()
 	if nowPaused == prevPaused {

@@ -39,12 +39,12 @@ func ValidateWorkerEnv(lookup func(string) (string, bool)) error {
 		lookup = os.LookupEnv
 	}
 	for _, spec := range workerIntEnvSpecs {
-		if err := validateIntLookup(lookup, spec); err != nil {
+		if err := ValidateIntLookup(lookup, spec.key, spec.min, spec.max); err != nil {
 			return err
 		}
 	}
 	for _, key := range workerBoolEnvKeys {
-		if err := validateBoolLookup(lookup, key); err != nil {
+		if err := ValidateBoolLookup(lookup, key); err != nil {
 			return err
 		}
 	}
@@ -62,15 +62,15 @@ func validateWorkerEnumsAndBackendsLookup(lookup func(string) (string, bool)) er
 			return err
 		}
 	}
-	if err := validateBackendsLookup(lookup, "GPU_GRID_BACKENDS"); err != nil {
+	if err := ValidateBackendsLookup(lookup, "GPU_GRID_BACKENDS"); err != nil {
 		return err
 	}
-	return validateBackendsLookup(lookup, "ENABLED_BACKENDS")
+	return ValidateBackendsLookup(lookup, "ENABLED_BACKENDS")
 }
 
 func parseAndNormalizeBackends(rawList []string) ([]string, error) {
 	if len(rawList) == 0 {
-		return defaultEnabledBackends(), nil
+		return DefaultEnabledBackends(), nil
 	}
 	seen := make(map[string]bool, len(rawList))
 	out := make([]string, 0, len(rawList))
@@ -88,7 +88,7 @@ func parseAndNormalizeBackends(rawList []string) ([]string, error) {
 	return out, nil
 }
 
-func defaultEnabledBackends() []string {
+func DefaultEnabledBackends() []string {
 	return []string{
 		string(nodecore.BackendLlamaLocal),
 		string(nodecore.BackendLlamaRPC),
@@ -99,20 +99,20 @@ func defaultEnabledBackends() []string {
 	}
 }
 
-func validateIntLookup(lookup func(string) (string, bool), spec envIntBound) error {
-	raw, ok := lookup(spec.key)
+func ValidateIntLookup(lookup func(string) (string, bool), key string, minVal, maxVal int) error {
+	raw, ok := lookup(key)
 	clean := strings.TrimSpace(raw)
 	if !ok || clean == "" {
 		return nil
 	}
 	v, err := strconv.Atoi(clean)
-	if err != nil || v < spec.min || v > spec.max {
-		return derr.Validationf(derr.CodeValidation, "environment variable %s=%q must be an integer between %d and %d", spec.key, raw, spec.min, spec.max)
+	if err != nil || v < minVal || v > maxVal {
+		return derr.Validationf(derr.CodeValidation, "environment variable %s=%q must be an integer between %d and %d", key, raw, minVal, maxVal)
 	}
 	return nil
 }
 
-func validateBoolLookup(lookup func(string) (string, bool), key string) error {
+func ValidateBoolLookup(lookup func(string) (string, bool), key string) error {
 	raw, ok := lookup(key)
 	clean := strings.ToLower(strings.TrimSpace(raw))
 	if !ok || clean == "" {
@@ -126,12 +126,12 @@ func validateBoolLookup(lookup func(string) (string, bool), key string) error {
 	}
 }
 
-func validateBackendsLookup(lookup func(string) (string, bool), key string) error {
+func ValidateBackendsLookup(lookup func(string) (string, bool), key string) error {
 	raw, ok := lookup(key)
 	clean := strings.TrimSpace(raw)
 	if !ok || clean == "" {
 		return nil
 	}
-	_, err := parseAndNormalizeBackends(splitCSV(clean))
+	_, err := parseAndNormalizeBackends(SplitCSV(clean))
 	return err
 }

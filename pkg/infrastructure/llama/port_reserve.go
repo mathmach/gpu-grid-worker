@@ -174,6 +174,13 @@ func awaitTCPReadinessIfConfigured(ctx context.Context, proc *SupervisedProcess,
 		proc.Stop()
 		return waitErr
 	}
+	select {
+	case <-proc.Done():
+		proc.MarkBootOutcome(false)
+		proc.Stop()
+		return fmt.Errorf("%s exited before TCP readiness: %s", spec.ProcessName, proc.StderrTail())
+	default:
+	}
 	if spec.MarkBootReady {
 		proc.MarkBootOutcome(true)
 	}

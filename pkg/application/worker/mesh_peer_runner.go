@@ -11,7 +11,7 @@ import (
 )
 
 func (e *Engine) refreshDiskAndCacheInventory() ([]string, int, bool) {
-	inv := e.cacheInventory
+	inv := e.sup.cacheInventory
 	if inv == nil {
 		return nil, 0, false
 	}
@@ -21,11 +21,13 @@ func (e *Engine) refreshDiskAndCacheInventory() ([]string, int, bool) {
 
 	digests, dErr := inv.ListCachedDigests(dataDir)
 	if dErr != nil {
+		e.logger.Warn("worker_cache_digest_scan_failed", "data_dir", dataDir, "error", dErr.Error())
 		digests = nil
 	}
 	freeMiB, fErr := inv.AvailableDiskMiB(dataDir)
 	probed := fErr == nil
 	if !probed {
+		e.logger.Warn("worker_disk_probe_failed", "data_dir", dataDir, "error", fErr.Error())
 		freeMiB = 0
 	}
 
@@ -43,55 +45,63 @@ func (e *Engine) startEnsureMeshPeerModel(
 	sendJSON func(protocol.ControlMsg) error,
 ) {
 	peerCtx, cancel := context.WithCancel(sessionCtx)
+	myDone := make(chan struct{})
 	e.mu.Lock()
-	prevCancel := e.meshPeerCancel
-	e.meshPeerGen++
-	gen := e.meshPeerGen
-	e.meshPeerCancel = cancel
+	prevCancel := e.sup.meshPeerCancel
+	prevDone := e.sup.meshPeerDone
+	e.sup.meshPeerGen++
+	gen := e.sup.meshPeerGen
+	e.sup.meshPeerCancel = cancel
+	e.sup.meshPeerDone = myDone
 	e.mu.Unlock()
 
 	cancelIfNonNil(prevCancel)
-	go e.runEnsureMeshPeerModel(peerCtx, gen, ctrl, sendJSON)
+	go e.runEnsureMeshPeerModel(peerCtx, gen, prevDone, myDone, ctrl, sendJSON)
 }
 
-func (e *Engine) detachMeshPeerCancellation() context.CancelFunc {
+func (e *Engine) detachMeshPeerCancellation() (context.CancelFunc, chan struct{}) {
 	e.mu.Lock()
-	cancel := e.meshPeerCancel
-	e.meshPeerCancel = nil
-	e.meshPeerGen++
+	cancel := e.sup.meshPeerCancel
+	done := e.sup.meshPeerDone
+	e.sup.meshPeerCancel = nil
+	e.sup.meshPeerGen++
 	e.mu.Unlock()
-	return cancel
+	return cancel, done
 }
 
-func (e *Engine) finishStopMeshPeerModel(reason string) {
-	e.meshPeerMu.Lock()
-	e.meshPeerMu.Unlock()
+func (e *Engine) finishStopMeshPeerModel(reason string, waitDone chan struct{}) {
+	if waitDone != nil {
+		<-waitDone
+	}
 	if reason != "" {
 		e.logger.Debug("worker_mesh_peer_model_cancelled", "reason", reason)
 	}
 }
 
 func (e *Engine) stopMeshPeerModel(reason string) {
-	cancel := e.detachMeshPeerCancellation()
+	cancel, waitDone := e.detachMeshPeerCancellation()
 	cancelIfNonNil(cancel)
-	e.finishStopMeshPeerModel(reason)
+	e.finishStopMeshPeerModel(reason, waitDone)
 }
 
 func (e *Engine) stopMeshPeerModelAsync(reason string) {
-	cancel := e.detachMeshPeerCancellation()
+	cancel, waitDone := e.detachMeshPeerCancellation()
 	cancelIfNonNil(cancel)
-	go e.finishStopMeshPeerModel(reason)
+	go e.finishStopMeshPeerModel(reason, waitDone)
 }
 
 func (e *Engine) runEnsureMeshPeerModel(
 	ctx context.Context,
 	gen uint64,
+	prevDone chan struct{},
+	myDone chan struct{},
 	ctrl protocol.ControlMsg,
 	sendJSON func(protocol.ControlMsg) error,
 ) {
-	e.meshPeerMu.Lock()
-	defer e.meshPeerMu.Unlock()
-
+	defer close(myDone)
+	if prevDone != nil {
+		<-prevDone
+	}
 	if !e.isMeshPeerGenCurrent(gen) {
 		return
 	}
@@ -143,7 +153,7 @@ func (e *Engine) checkMandatoryModelStorage(
 	probed bool,
 ) error {
 	if !probed {
-		return nil
+		return derr.New(derr.CodeUpstreamFailure, 503, "unable to verify free disk space for mandatory model "+ctrl.ModelID, nil)
 	}
 	missingMiB := e.estimateMissingModelMiB(ctrl, cached)
 	if missingMiB > 0 && freeMiB < missingMiB {
@@ -197,7 +207,7 @@ func (e *Engine) isMeshPeerGenCurrent(gen uint64) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	paused, _ := e.effectivePauseLocked()
-	return e.running && !paused && !e.pauseDraining && e.meshPeerGen == gen
+	return e.running && !paused && !e.sched.pauseDraining && e.sup.meshPeerGen == gen
 }
 
 func (e *Engine) reportMeshPeerError(
@@ -214,7 +224,7 @@ func (e *Engine) reportMeshPeerError(
 		return
 	}
 	e.mu.Lock()
-	current := e.meshPeerGen == gen
+	current := e.sup.meshPeerGen == gen
 	if current && err != nil {
 		e.lastError = err.Error()
 	}

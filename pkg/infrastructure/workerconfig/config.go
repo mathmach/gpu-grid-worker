@@ -133,7 +133,7 @@ func lookupOptionalBool(lookup func(string) (string, bool), key string) (*bool, 
 	if !ok || clean == "" {
 		return nil, nil
 	}
-	v, err := parseFlexibleBool(clean)
+	v, err := ParseFlexibleBool(clean)
 	if err != nil {
 		return nil, derr.Wrap(derr.CodeValidation, 400, "invalid environment variable value", err)
 	}
@@ -153,7 +153,7 @@ func lookupOptionalInt(lookup func(string) (string, bool), key string) (*int, er
 	return &v, nil
 }
 
-func parseFlexibleBool(v string) (bool, error) {
+func ParseFlexibleBool(v string) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "1", "true", "yes", "on":
 		return true, nil
@@ -164,15 +164,47 @@ func parseFlexibleBool(v string) (bool, error) {
 	}
 }
 
+type WorkerConfigDeps struct {
+	LookupEnv            func(string) (string, bool)
+	UserCacheDir         func() (string, error)
+	ReadBootstrapPayload func() nodecore.WorkerBootstrapPayload
+	DetectOSLocale       func() string
+	GOOS                 string
+}
+
+func normalizeWorkerConfigDeps(deps WorkerConfigDeps) WorkerConfigDeps {
+	if deps.LookupEnv == nil {
+		deps.LookupEnv = os.LookupEnv
+	}
+	if deps.UserCacheDir == nil {
+		deps.UserCacheDir = safeUserCacheBaseDir
+	}
+	if deps.ReadBootstrapPayload == nil {
+		deps.ReadBootstrapPayload = readCurrentExeBootstrapPayload
+	}
+	if deps.DetectOSLocale == nil {
+		deps.DetectOSLocale = detectOSLocaleName
+	}
+	if strings.TrimSpace(deps.GOOS) == "" {
+		deps.GOOS = runtime.GOOS
+	}
+	return deps
+}
+
 func LoadWorkerConfig(args []string) (WorkerConfig, error) {
-	if err := ValidateWorkerEnv(os.LookupEnv); err != nil {
+	return LoadWorkerConfigWithDeps(args, WorkerConfigDeps{})
+}
+
+func LoadWorkerConfigWithDeps(args []string, deps WorkerConfigDeps) (WorkerConfig, error) {
+	normDeps := normalizeWorkerConfigDeps(deps)
+	if err := ValidateWorkerEnv(normDeps.LookupEnv); err != nil {
 		return WorkerConfig{}, err
 	}
-	spec, err := readWorkerEnvSpec(os.LookupEnv)
+	spec, err := readWorkerEnvSpec(normDeps.LookupEnv)
 	if err != nil {
 		return WorkerConfig{}, err
 	}
-	cfg := defaultWorkerConfig(args, spec)
+	cfg, dirErr := defaultWorkerConfig(args, spec, normDeps)
 
 	var devsRaw string
 	var modelsRaw string
@@ -207,6 +239,9 @@ func LoadWorkerConfig(args []string) (WorkerConfig, error) {
 	if err := fs.Parse(args); err != nil {
 		return WorkerConfig{}, err
 	}
+	if dirErr != nil && strings.TrimSpace(cfg.DataDir) == "" {
+		return WorkerConfig{}, dirErr
+	}
 	idleFlagExplicit := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -226,22 +261,27 @@ func LoadWorkerConfig(args []string) (WorkerConfig, error) {
 	return cfg, nil
 }
 
-func defaultWorkerConfig(args []string, spec workerEnvSpec) WorkerConfig {
-	dataDir := resolveWorkerDataDir(spec.DataDir)
-	cfgPath := cmp.Or(strings.TrimSpace(spec.ConfigPath), filepath.Join(dataDir, "config.json"))
+func defaultWorkerConfig(args []string, spec workerEnvSpec, deps WorkerConfigDeps) (WorkerConfig, error) {
+	dataDir, dirErr := resolveWorkerDataDirWithCacheFn(spec.DataDir, deps.UserCacheDir)
+	var cfgPath string
+	if cleanCfg := strings.TrimSpace(spec.ConfigPath); cleanCfg != "" {
+		cfgPath = cleanCfg
+	} else if dataDir != "" {
+		cfgPath = filepath.Join(dataDir, "config.json")
+	}
 	envTok := cmp.Or(strings.TrimSpace(spec.GridWorkerToken), strings.TrimSpace(spec.FallbackToken))
 	insecureWS := spec.FallbackInsecure
 	if spec.WorkerInsecureWS != nil {
 		insecureWS = *spec.WorkerInsecureWS
 	}
 	rawEnvBackends := cmp.Or(strings.TrimSpace(spec.WorkerBackends), strings.TrimSpace(spec.FallbackBackends))
-	backends := splitCSV(rawEnvBackends)
+	backends := SplitCSV(rawEnvBackends)
 	backendsExplicit := len(backends) > 0
 	if !backendsExplicit {
-		backends = defaultEnabledBackends()
+		backends = DefaultEnabledBackends()
 	}
 	cdnModels := strings.TrimRight(cmp.Or(strings.TrimSpace(spec.WorkerCDNModels), strings.TrimSpace(spec.FallbackCDN)), "/")
-	embedded := readCurrentExeBootstrapPayload()
+	embedded := deps.ReadBootstrapPayload()
 	bootstrapURLs := nodecore.DefaultNetworkBootstrapURLs()
 	if len(embedded.BootstrapURLs) > 0 {
 		bootstrapURLs = append([]string(nil), embedded.BootstrapURLs...)
@@ -262,13 +302,13 @@ func defaultWorkerConfig(args []string, spec workerEnvSpec) WorkerConfig {
 		ScheduleMode:            strings.TrimSpace(spec.ScheduleMode),
 		IdleThresholdSec:        derefIntOr(spec.IdleThresholdSec, 0),
 		SoloEngineBootTimeout:   resolveWorkerSoloBootTimeout(spec),
-		ControlAddr:             "127.0.0.1:17771",
+		ControlAddr:             "127.0.0.1:" + strconv.Itoa(nodecore.DefaultWorkerControlPort),
 		ControlPort:             nodecore.DefaultWorkerControlPort,
 		DataDir:                 dataDir,
 		ConfigPath:              cfgPath,
-		DefaultLanguage:         detectSystemLanguage(spec),
-		HasDesktopDisplay:       HasGraphicalDisplayFor(runtime.GOOS, os.LookupEnv, args),
-	}
+		DefaultLanguage:         detectSystemLanguage(spec, deps.DetectOSLocale),
+		HasDesktopDisplay:       HasGraphicalDisplayFor(deps.GOOS, deps.LookupEnv, args),
+	}, dirErr
 }
 
 func mergeDefaultAndEmbeddedBootstrapKeys(embeddedKeys []string) []string {
@@ -292,14 +332,6 @@ func readCurrentExeBootstrapPayload() nodecore.WorkerBootstrapPayload {
 		return nodecore.WorkerBootstrapPayload{}
 	}
 	return payload
-}
-
-func ReadExecutableBootstrapGatewayURL(exePath string) string {
-	payload, ok := ReadExecutableBootstrapPayload(exePath)
-	if !ok {
-		return ""
-	}
-	return payload.GatewayURL
 }
 
 func ReadExecutableBootstrapPayload(exePath string) (nodecore.WorkerBootstrapPayload, bool) {
@@ -358,7 +390,7 @@ func applyParsedWorkerFlags(cfg *WorkerConfig, devsRaw, modelsRaw, backendsRaw, 
 		}
 		cfg.GatewayURL = normURL
 	}
-	if rawBoot := splitCSV(bootstrapRaw); len(rawBoot) > 0 {
+	if rawBoot := SplitCSV(bootstrapRaw); len(rawBoot) > 0 {
 		normBoot, err := nodecore.NormalizeBootstrapDiscoveryURLList(rawBoot, cfg.InsecureWS)
 		if err != nil {
 			return err
@@ -369,8 +401,8 @@ func applyParsedWorkerFlags(cfg *WorkerConfig, devsRaw, modelsRaw, backendsRaw, 
 	if cfg.Headless {
 		cfg.HasDesktopDisplay = false
 	}
-	cfg.Devices = splitCSV(devsRaw)
-	rawBackends := splitCSV(backendsRaw)
+	cfg.Devices = SplitCSV(devsRaw)
+	rawBackends := SplitCSV(backendsRaw)
 	if len(rawBackends) == 0 {
 		rawBackends = cfg.EnabledBackends
 	}
@@ -401,7 +433,7 @@ func validateSoloBootTimeout(timeout time.Duration) error {
 
 func validateWorkerModeAndSchedule(cfg *WorkerConfig, modelsRaw string) error {
 	if cfg.ModelMode != "" || modelsRaw != "" {
-		normMode, normModels, err := nodecore.ParseModelSelection(cfg.ModelMode, splitCSV(modelsRaw))
+		normMode, normModels, err := nodecore.ParseModelSelection(cfg.ModelMode, SplitCSV(modelsRaw))
 		if err != nil {
 			return err
 		}
@@ -418,7 +450,7 @@ func validateWorkerModeAndSchedule(cfg *WorkerConfig, modelsRaw string) error {
 	return nil
 }
 
-func splitCSV(raw string) []string {
+func SplitCSV(raw string) []string {
 	var out []string
 	for _, part := range strings.Split(raw, ",") {
 		if p := strings.TrimSpace(part); p != "" {
@@ -467,15 +499,17 @@ func isNonInteractiveRemoteSession(lookup func(string) (string, bool)) bool {
 	return false
 }
 
-func detectSystemLanguage(spec workerEnvSpec) string {
+func detectSystemLanguage(spec workerEnvSpec, detectLocale func() string) string {
 	for _, candidate := range []string{spec.GridLang, spec.LCAll, spec.LCMessages, spec.PosixLang} {
 		raw := strings.TrimSpace(candidate)
 		if !isNeutralPOSIXLocale(raw) {
 			return ClassifyLocaleTag(raw)
 		}
 	}
-	if osLoc := strings.TrimSpace(detectOSLocaleName()); osLoc != "" {
-		return ClassifyLocaleTag(osLoc)
+	if detectLocale != nil {
+		if osLoc := strings.TrimSpace(detectLocale()); osLoc != "" {
+			return ClassifyLocaleTag(osLoc)
+		}
 	}
 	return "en"
 }
@@ -493,16 +527,25 @@ func isNeutralPOSIXLocale(raw string) bool {
 	return clean == "" || clean == "c" || strings.HasPrefix(clean, "c.") || clean == "posix"
 }
 
+type SubprocessEnvOptions struct {
+	ExtraSensitivePrefixes []string
+	ExtraSensitiveKeys     []string
+}
+
 func RuntimePathEnv(runtimeDir string) []string {
 	return BuildSubprocessEnv(nil, runtimeDir, "")
 }
 
 func BuildSubprocessEnv(baseEnv []string, runtimeDir, extraLibPath string) []string {
+	return BuildSubprocessEnvWithOptions(baseEnv, runtimeDir, extraLibPath, SubprocessEnvOptions{})
+}
+
+func BuildSubprocessEnvWithOptions(baseEnv []string, runtimeDir, extraLibPath string, opts SubprocessEnvOptions) []string {
 	raw := baseEnv
 	if len(raw) == 0 {
 		raw = os.Environ()
 	}
-	sanitized := sanitizeSubprocessEnviron(raw)
+	sanitized := SanitizeSubprocessEnviron(raw, opts)
 	if runtime.GOOS == "windows" {
 		prefix := prependEnvList(runtimeDir, extraLibPath, ";")
 		return upsertEnvVar(sanitized, "PATH", prependEnvList(prefix, lookupEnvSlice(sanitized, "PATH"), ";"))
@@ -521,11 +564,11 @@ func lookupEnvSlice(envSlice []string, key string) string {
 	return ""
 }
 
-func sanitizeSubprocessEnviron(rawEnv []string) []string {
+func SanitizeSubprocessEnviron(rawEnv []string, opts SubprocessEnvOptions) []string {
 	out := make([]string, 0, len(rawEnv))
 	for _, entry := range rawEnv {
 		key, _, ok := strings.Cut(entry, "=")
-		if !ok || isSensitiveSubprocessEnvKey(key) {
+		if !ok || IsSensitiveSubprocessEnvKey(key, opts) {
 			continue
 		}
 		out = append(out, entry)
@@ -533,24 +576,49 @@ func sanitizeSubprocessEnviron(rawEnv []string) []string {
 	return out
 }
 
-func isSensitiveSubprocessEnvKey(key string) bool {
+func IsSensitiveSubprocessEnvKey(key string, opts SubprocessEnvOptions) bool {
 	upper := strings.ToUpper(strings.TrimSpace(key))
-	for _, suffix := range []string{"_SECRET", "_SECRET_KEY", "_PASSWORD", "_TOKEN", "_TOKENS", "_API_KEY"} {
+	if hasSensitiveSuffix(upper) || hasSensitivePrefix(upper, opts.ExtraSensitivePrefixes) {
+		return true
+	}
+	switch upper {
+	case "GRID_WORKER_TOKEN", "GPU_GRID_TOKEN", "HF_TOKEN", "HF_HUB_TOKEN", "HUGGING_FACE_HUB_TOKEN",
+		"OLLAMA_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY":
+		return true
+	}
+	for _, extraKey := range opts.ExtraSensitiveKeys {
+		if upper == strings.ToUpper(strings.TrimSpace(extraKey)) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSensitiveSuffix(upper string) bool {
+	for _, suffix := range []string{
+		"_SECRET", "_SECRET_KEY", "_PASSWORD", "_TOKEN", "_TOKENS",
+		"_API_KEY", "_ACCESS_KEY", "_PRIVATE_KEY", "_CREDENTIALS",
+	} {
 		if strings.HasSuffix(upper, suffix) {
 			return true
 		}
 	}
-	for _, prefix := range []string{"MODEL_HUB_", "MODELSCOPE_", "CIVITAI_"} {
+	return false
+}
+
+func hasSensitivePrefix(upper string, extraPrefixes []string) bool {
+	for _, prefix := range []string{"MODEL_HUB_", "MODELSCOPE_", "CIVITAI_", "AWS_"} {
 		if strings.HasPrefix(upper, prefix) {
 			return true
 		}
 	}
-	switch upper {
-	case "GRID_WORKER_TOKEN", "GPU_GRID_TOKEN", "HF_TOKEN", "HF_HUB_TOKEN", "HUGGING_FACE_HUB_TOKEN", "OLLAMA_API_KEY":
-		return true
-	default:
-		return false
+	for _, prefix := range extraPrefixes {
+		clean := strings.ToUpper(strings.TrimSpace(prefix))
+		if clean != "" && strings.HasPrefix(upper, clean) {
+			return true
+		}
 	}
+	return false
 }
 
 func prependEnvList(first, existing, sep string) string {

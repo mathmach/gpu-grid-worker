@@ -25,42 +25,43 @@ func TestTableIdempotentTransitionsAndTerminalStateEnforcement(t *testing.T) {
 		stateFailed:     {},
 	})
 
-	next, err := table.Transition(statePending, stateProcessing)
-	if err != nil || next != stateProcessing {
-		t.Fatalf("expected PENDING -> PROCESSING to succeed, got next=%s err=%v", next, err)
-	}
-	same, err := table.Transition(stateProcessing, stateProcessing)
-	if err != nil || same != stateProcessing {
-		t.Fatalf("expected idempotent PROCESSING -> PROCESSING to succeed, got next=%s err=%v", same, err)
-	}
-	done, err := table.Transition(stateProcessing, stateCompleted)
-	if err != nil || done != stateCompleted {
-		t.Fatalf("expected PROCESSING -> COMPLETED to succeed, got next=%s err=%v", done, err)
-	}
+	assertFSMTransitionOK(t, &table, statePending, stateProcessing)
+	assertFSMTransitionOK(t, &table, stateProcessing, stateProcessing)
+	assertFSMTransitionOK(t, &table, stateProcessing, stateCompleted)
+
 	if !table.CanTransition(stateCompleted, stateCompleted) || !table.CanTransition(stateFailed, stateFailed) {
 		t.Fatal("expected known terminal states to permit idempotent self-transitions when allowIdemp=true")
 	}
-
 	if table.CanTransition(stateCompleted, statePending) || table.CanTransition(stateCompleted, stateFailed) {
 		t.Fatal("expected terminal COMPLETED state to reject outbound transitions")
 	}
-	stay, termErr := table.Transition(stateCompleted, stateProcessing)
-	if termErr == nil || stay != stateCompleted {
-		t.Fatalf("expected illegal transition from terminal state to preserve original state, got stay=%s err=%v", stay, termErr)
+	assertFSMTransitionIllegal(t, &table, stateCompleted, stateProcessing)
+
+	if table.CanTransition(stateUnknown, stateUnknown) || table.CanTransition("", "") {
+		t.Fatal("expected unknown or empty state to reject idempotent self-transition")
+	}
+}
+
+func assertFSMTransitionOK(t *testing.T, table *fsm.Table[sampleState], from, to sampleState) {
+	t.Helper()
+	got, err := table.Transition(from, to)
+	if err != nil || got != to {
+		t.Fatalf("expected %s -> %s to succeed, got next=%s err=%v", from, to, got, err)
+	}
+}
+
+func assertFSMTransitionIllegal(t *testing.T, table *fsm.Table[sampleState], from, to sampleState) {
+	t.Helper()
+	stay, termErr := table.Transition(from, to)
+	if termErr == nil || stay != from {
+		t.Fatalf("expected illegal transition %s -> %s to preserve original state, got stay=%s err=%v", from, to, stay, termErr)
 	}
 	appErr, ok := derr.AsAppError(termErr)
 	if !ok || appErr.Code != derr.CodeIllegalState || appErr.HTTPStatus != 409 {
 		t.Fatalf("expected 409 CodeIllegalState AppError, got ok=%v err=%+v", ok, appErr)
 	}
-	if appErr.Params["entity"] != "sample_job" || appErr.Params["from"] != "COMPLETED" || appErr.Params["to"] != "PROCESSING" {
+	if appErr.Params["entity"] != "sample_job" || appErr.Params["from"] != string(from) || appErr.Params["to"] != string(to) {
 		t.Fatalf("unexpected transition error params: %+v", appErr.Params)
-	}
-
-	if table.CanTransition(stateUnknown, stateUnknown) {
-		t.Fatal("expected unknown state outside transitions map to reject idempotent self-transition")
-	}
-	if table.CanTransition("", "") {
-		t.Fatal("expected empty state to reject idempotent self-transition")
 	}
 }
 

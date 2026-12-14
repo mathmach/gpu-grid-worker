@@ -1,6 +1,7 @@
 package arch_test
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +13,76 @@ import (
 func TestPublicWorkerRepoZeroProprietaryLeak(t *testing.T) {
 	root := findRepoRoot(t)
 	selfFile := filepath.Clean(filepath.Join(root, "tests", "arch", "public_leak_guard_test.go"))
+	assertRequiredOSSGovernanceFiles(t, root)
 
+	forbiddenCaseInsensitive := []string{
+		"gpu-grid/internal/",
+		"gpu-grid/cmd/",
+		`github.com/mathmach/gpu-grid"`,
+		"stripe",
+		"whsec_",
+		"sqlite",
+		"jackc/pgx",
+		"pgxpool",
+		"pgdialect",
+		"persistence/postgres",
+		"database_url",
+		"db_schema",
+		"uptrace/bun",
+		"pressly/goose",
+		"tiktoken",
+		"caarlos0/env",
+		"godotenv",
+		"escrow_lot",
+		"escrow",
+		"credit_hold",
+		"hold_credit",
+		"settleinferencewithhold",
+		"releasehold",
+		"budget_limit_nano",
+		"ledger_entries",
+		"promo_credit",
+		"pending_settlement",
+		"waitlist_lead",
+		"pending_registration",
+		"domain/orderbook",
+		"orderbook_matcher",
+		"orderbookmatcher",
+		"gatewayweb",
+		"admin_listen_addr",
+		"outbox_events",
+		"system_admin",
+		"grid_admin_session",
+		"brl_per_credit_cents",
+		"base_compute_rate_per_1m",
+		"allow_dev_simulator",
+		"smtp_",
+		"admin_bootstrap",
+	}
+
+	walkErr := filepath.WalkDir(root, func(path string, d os.DirEntry, wErr error) error {
+		if wErr != nil {
+			return wErr
+		}
+		if d.IsDir() {
+			if shouldSkipPublicLeakDir(root, path) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Clean(path) == selfFile {
+			return nil
+		}
+		assertZeroProprietaryTokens(t, path, forbiddenCaseInsensitive)
+		return nil
+	})
+	if walkErr != nil {
+		t.Fatalf("walk repo root: %v", walkErr)
+	}
+}
+
+func assertRequiredOSSGovernanceFiles(t *testing.T, root string) {
+	t.Helper()
 	requiredOSSFiles := []string{
 		"LICENSE",
 		"NOTICE",
@@ -29,62 +99,16 @@ func TestPublicWorkerRepoZeroProprietaryLeak(t *testing.T) {
 			t.Errorf("required OSS governance/build file missing or empty: %s", req)
 		}
 	}
+}
 
-	forbiddenCaseInsensitive := []string{
-		"gpu-grid/internal/",
-		"gpu-grid/cmd/",
-		"stripe",
-		"whsec_",
-		"sqlite",
-		"jackc/pgx",
-		"pgdialect",
-		"persistence/postgres",
-		"database_url",
-		"db_schema",
-		"uptrace/bun",
-		"pressly/goose",
-		"tiktoken",
-		"caarlos0/env",
-		"godotenv",
-		"escrow_lot",
-		"credit_hold",
-		"promo_credit",
-		"pending_settlement",
-		"waitlist_lead",
-		"pending_registration",
-		"domain/orderbook",
-		"system_admin",
-		"grid_admin_session",
-		"brl_per_credit_cents",
-		"base_compute_rate_per_1m",
-		"allow_dev_simulator",
-		"smtp_",
-		"admin_bootstrap",
+func shouldSkipPublicLeakDir(root, path string) bool {
+	if filepath.Clean(path) == filepath.Clean(root) {
+		return false
 	}
-
-	for _, single := range []string{"go.mod", "README.md", "SECURITY.md", "CONTRIBUTING.md", "NOTICE", "build.bat", "validate.bat"} {
-		full := filepath.Join(root, single)
-		if _, err := os.Stat(full); err == nil {
-			assertZeroProprietaryTokens(t, full, forbiddenCaseInsensitive)
-		}
-	}
-
-	for _, tree := range []string{"cmd", "pkg", "tests", ".github"} {
-		base := filepath.Join(root, tree)
-		if _, err := os.Stat(base); err != nil {
-			continue
-		}
-		walkErr := filepath.WalkDir(base, func(path string, d os.DirEntry, wErr error) error {
-			if wErr != nil || d.IsDir() || filepath.Clean(path) == selfFile {
-				return wErr
-			}
-			assertZeroProprietaryTokens(t, path, forbiddenCaseInsensitive)
-			return nil
-		})
-		if walkErr != nil {
-			t.Fatalf("walk %s: %v", tree, walkErr)
-		}
-	}
+	base := filepath.Base(path)
+	return slices.Contains([]string{
+		".git", "dist", "build", "out", "coverage", "assets", "data", ".next", "_next", "node_modules",
+	}, base)
 }
 
 func assertZeroProprietaryTokens(t *testing.T, path string, forbidden []string) {
@@ -93,11 +117,18 @@ func assertZeroProprietaryTokens(t *testing.T, path string, forbidden []string) 
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return
+	}
 	lower := strings.ToLower(string(raw))
 	for _, tok := range forbidden {
 		if strings.Contains(lower, tok) {
 			t.Errorf("proprietary or gateway-only token %q leaked into public worker repo file %s", tok, path)
 		}
+	}
+	scrubbedOrderBook := strings.ReplaceAll(lower, "orderbookrank", "")
+	if strings.Contains(scrubbedOrderBook, "orderbook") {
+		t.Errorf("proprietary or gateway-only token %q leaked into public worker repo file %s", "orderbook", path)
 	}
 }
 
@@ -163,8 +194,12 @@ func isForbiddenWorkerTrackedArtifact(slash string) bool {
 			return true
 		}
 	}
-	for _, suffix := range []string{".exe", ".dll", ".so", ".dylib", ".test", ".tsbuildinfo"} {
-		if strings.HasSuffix(slash, suffix) {
+	base := filepath.Base(slash)
+	if base == ".env" || strings.HasPrefix(base, ".env.") {
+		return true
+	}
+	for _, suffix := range []string{".exe", ".dll", ".so", ".dylib", ".test", ".tsbuildinfo", ".gguf", ".safetensors", ".onnx", ".env", ".pem", ".key"} {
+		if strings.HasSuffix(strings.ToLower(slash), suffix) {
 			return true
 		}
 	}

@@ -135,9 +135,13 @@ func splitAuthorityHostPort(authority string) (string, string, bool) {
 	return "", "", false
 }
 
+func normalizeHostName(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+}
+
 func IsLocalOrPrivateGatewayHost(host string) bool {
-	clean := strings.TrimSpace(host)
-	if clean == "" || strings.EqualFold(clean, "localhost") {
+	clean := normalizeHostName(host)
+	if clean == "" || clean == "localhost" || strings.HasSuffix(clean, ".localhost") {
 		return true
 	}
 	addr, err := netip.ParseAddr(clean)
@@ -145,7 +149,10 @@ func IsLocalOrPrivateGatewayHost(host string) bool {
 		return false
 	}
 	addr = addr.Unmap()
-	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast()
+	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() {
+		return true
+	}
+	return addr.Is4() && isSharedCGNATIPv4(addr.As4())
 }
 
 func ValidateWorkerDownloadURL(rawURL, gatewayBaseURL string, allowPlainHTTP bool) (string, error) {
@@ -233,7 +240,7 @@ func parseDownloadTargetURL(resolved, rawURL string) (*url.URL, error) {
 }
 
 func enforceDownloadSchemeAndSSRF(u, gwParsed *url.URL, gwSecure, allowPlainHTTP bool) error {
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	host := normalizeHostName(u.Hostname())
 	isHTTP := strings.EqualFold(u.Scheme, "http")
 	if isHTTP && gwSecure {
 		return derr.New(derr.CodeValidation, 400, "plaintext HTTP download downgrade is forbidden over TLS gateway", nil)
@@ -263,7 +270,7 @@ func matchesExplicitGatewayOrigin(target, gw *url.URL) bool {
 }
 
 func normalizeHostLiteral(raw string) string {
-	clean := strings.ToLower(strings.TrimSpace(raw))
+	clean := normalizeHostName(raw)
 	if addr, err := netip.ParseAddr(clean); err == nil {
 		return addr.Unmap().String()
 	}
@@ -281,10 +288,11 @@ func effectiveURLPort(u *url.URL) string {
 }
 
 func isBlockedDownloadHost(host string) bool {
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".local") {
+	clean := normalizeHostName(host)
+	if clean == "" || clean == "localhost" || strings.HasSuffix(clean, ".localhost") || strings.HasSuffix(clean, ".internal") || strings.HasSuffix(clean, ".local") {
 		return true
 	}
-	addr, err := netip.ParseAddr(host)
+	addr, err := netip.ParseAddr(clean)
 	if err != nil {
 		return false
 	}
@@ -303,10 +311,11 @@ func isAlwaysBlockedMetadataOrControlTarget(host, port string) bool {
 	if port == "17771" {
 		return true
 	}
-	if strings.EqualFold(host, "metadata.google.internal") {
+	clean := normalizeHostName(host)
+	if clean == "metadata.google.internal" {
 		return true
 	}
-	addr, err := netip.ParseAddr(host)
+	addr, err := netip.ParseAddr(clean)
 	if err != nil {
 		return false
 	}

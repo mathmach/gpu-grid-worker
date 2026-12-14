@@ -24,13 +24,21 @@ func (tc TraceContext) String() string {
 }
 
 func NewTraceParent() string {
+	tp, err := NewTraceParentChecked()
+	if err != nil {
+		panic(err)
+	}
+	return tp
+}
+
+func NewTraceParentChecked() (string, error) {
 	var buf [24]byte
 	if _, err := rand.Read(buf[:]); err != nil {
-		return "00-00000000000000000000000000000001-0000000000000001-01"
+		return "", derr.Wrap(derr.CodeInternal, 500, "csrng read failed generating traceparent", err)
 	}
 	ensureNonZeroSlice(buf[:16])
 	ensureNonZeroSlice(buf[16:24])
-	return fmt.Sprintf("00-%s-%s-01", hex.EncodeToString(buf[:16]), hex.EncodeToString(buf[16:24]))
+	return fmt.Sprintf("00-%s-%s-01", hex.EncodeToString(buf[:16]), hex.EncodeToString(buf[16:24])), nil
 }
 
 func ParseTraceParent(raw string) (TraceContext, error) {

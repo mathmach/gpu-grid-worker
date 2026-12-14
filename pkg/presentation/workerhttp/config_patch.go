@@ -1,6 +1,8 @@
 package workerhttp
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"io"
@@ -84,31 +86,37 @@ func decodeConfigPatch(rw http.ResponseWriter, req *http.Request) (configPatch, 
 	if req.Body == nil {
 		return patch, derr.New(derr.CodeValidation, http.StatusBadRequest, "request JSON body is required", nil)
 	}
-	bounded := http.MaxBytesReader(rw, req.Body, 64<<10)
-	dec := json.NewDecoder(bounded)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&patch); err != nil {
+	rawBody, err := io.ReadAll(http.MaxBytesReader(rw, req.Body, 64<<10))
+	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			return patch, derr.New(derr.CodeValidation, http.StatusRequestEntityTooLarge, "configuration payload exceeds 64 KiB limit", nil)
 		}
 		return patch, derr.New(derr.CodeValidation, http.StatusBadRequest, "invalid configuration JSON payload", nil)
 	}
+	if err := rejectExplicitNullJSONFields(rawBody); err != nil {
+		return patch, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(rawBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&patch); err != nil {
+		return patch, derr.New(derr.CodeValidation, http.StatusBadRequest, "invalid configuration JSON payload", nil)
+	}
 	var extra any
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return patch, derr.New(derr.CodeValidation, http.StatusBadRequest, "unexpected trailing JSON data", nil)
 	}
-	if err := validateConfigPatchNumbers(patch); err != nil {
-		return patch, err
-	}
 	return patch, nil
 }
 
-func validateConfigPatchNumbers(patch configPatch) error {
-	if patch.IdleThresholdSec != nil {
-		sec := *patch.IdleThresholdSec
-		if sec < worker.MinIdleThresholdSec || sec > worker.MaxIdleThresholdSec {
-			return derr.New(derr.CodeValidation, http.StatusBadRequest, "idleThresholdSec must be between 15 and 3600", nil)
+func rejectExplicitNullJSONFields(rawBody []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &fields); err != nil {
+		return derr.New(derr.CodeValidation, http.StatusBadRequest, "invalid configuration JSON payload", nil)
+	}
+	for key, val := range fields {
+		if bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
+			return derr.Validationf(derr.CodeValidation, "configuration field %q cannot be null", key)
 		}
 	}
 	return nil
@@ -116,27 +124,19 @@ func validateConfigPatchNumbers(patch configPatch) error {
 
 func buildUpdateSettings(patch configPatch) (worker.UpdateSettings, error) {
 	var upd worker.UpdateSettings
-	if err := applyPatchIdentity(&upd, patch); err != nil {
-		return upd, err
-	}
+	applyPatchIdentity(&upd, patch)
 	applyPatchSchedule(&upd, patch)
-	if err := applyPatchAppearance(&upd, patch); err != nil {
-		return upd, err
-	}
+	applyPatchAppearance(&upd, patch)
 	if err := applyPatchModelAndBackends(&upd, patch); err != nil {
 		return upd, err
 	}
 	return upd, nil
 }
 
-func applyPatchIdentity(upd *worker.UpdateSettings, patch configPatch) error {
+func applyPatchIdentity(upd *worker.UpdateSettings, patch configPatch) {
 	if patch.GatewayURL != nil {
-		normGW, err := nodecore.NormalizeGatewayURL(*patch.GatewayURL)
-		if err != nil {
-			return err
-		}
 		upd.GatewayURLSet = true
-		upd.GatewayURL = normGW
+		upd.GatewayURL = *patch.GatewayURL
 	}
 	upd.GatewayPinned = patch.GatewayPinned
 	if patch.WorkerToken != nil {
@@ -151,7 +151,6 @@ func applyPatchIdentity(upd *worker.UpdateSettings, patch configPatch) error {
 		upd.SelectedIDsSet = true
 		upd.SelectedIDs = append([]string(nil), (*patch.SelectedIDs)...)
 	}
-	return nil
 }
 
 func applyPatchSchedule(upd *worker.UpdateSettings, patch configPatch) {
@@ -166,24 +165,15 @@ func applyPatchSchedule(upd *worker.UpdateSettings, patch configPatch) {
 	upd.ManualPaused = patch.ManualPaused
 }
 
-func applyPatchAppearance(upd *worker.UpdateSettings, patch configPatch) error {
+func applyPatchAppearance(upd *worker.UpdateSettings, patch configPatch) {
 	if patch.Language != nil {
-		parsedLang, err := nodecore.ParseWorkerLanguage(*patch.Language)
-		if err != nil {
-			return err
-		}
 		upd.LanguageSet = true
-		upd.Language = parsedLang
+		upd.Language = *patch.Language
 	}
 	if patch.UIMode != nil {
-		parsedMode, err := nodecore.ParseWorkerUIMode(*patch.UIMode)
-		if err != nil {
-			return err
-		}
 		upd.UIModeSet = true
-		upd.UIMode = string(parsedMode)
+		upd.UIMode = *patch.UIMode
 	}
-	return nil
 }
 
 func applyPatchModelAndBackends(upd *worker.UpdateSettings, patch configPatch) error {
@@ -192,28 +182,16 @@ func applyPatchModelAndBackends(upd *worker.UpdateSettings, patch configPatch) e
 		return err
 	}
 	if rawMode != nil {
-		parsedRole, err := nodecore.ParseServingRole(*rawMode)
-		if err != nil {
-			return err
-		}
 		upd.ModelModeSet = true
-		upd.ModelMode = string(parsedRole)
+		upd.ModelMode = *rawMode
 	}
 	if patch.SelectedModels != nil {
 		upd.SelectedModelsSet = true
 		upd.SelectedModels = append([]string(nil), (*patch.SelectedModels)...)
 	}
 	if patch.EnabledBackends != nil {
-		validated := make([]string, 0, len(*patch.EnabledBackends))
-		for _, raw := range *patch.EnabledBackends {
-			parsed, err := nodecore.ParseEngineBackend(raw)
-			if err != nil {
-				return err
-			}
-			validated = append(validated, parsed.String())
-		}
 		upd.BackendsSet = true
-		upd.EnabledBackends = validated
+		upd.EnabledBackends = append([]string(nil), (*patch.EnabledBackends)...)
 	}
 	return nil
 }
@@ -232,7 +210,6 @@ func resolvePatchedModelMode(primary, alias *string) (*string, error) {
 }
 
 func (h *Handler) buildConfigResponse(snap worker.StatusSnapshot) ConfigResponse {
-	soloStatus, soloModel := deriveSoloState(snap)
 	return ConfigResponse{
 		GatewayURL:        snap.GatewayURL,
 		GatewayPinned:     snap.GatewayPinned,
@@ -243,13 +220,13 @@ func (h *Handler) buildConfigResponse(snap worker.StatusSnapshot) ConfigResponse
 		ScheduleMode:      snap.ScheduleMode,
 		IdleThresholdSec:  snap.IdleThresholdSec,
 		ManualPaused:      snap.ManualPaused,
-		PauseDraining:     snap.PauseDraining || isPauseDraining(snap.Status),
+		PauseDraining:     nodecore.IsPauseDrainingStatus(snap.PauseDraining, snap.Status),
 		ModelMode:         snap.ModelMode,
 		SelectedModels:    nonNilStrings(snap.SelectedModels),
 		EnabledBackends:   nonNilStrings(snap.EnabledBackends),
 		SupportedBackends: nonNilStrings(snap.SupportedBackends),
-		SoloEngineStatus:  soloStatus,
-		SoloModelID:       soloModel,
+		SoloEngineStatus:  cmp.Or(strings.TrimSpace(snap.SoloEngineStatus), worker.SoloStatusIdle),
+		SoloModelID:       snap.SoloModelID,
 		Language:          snap.Language,
 		UIMode:            snap.UIMode,
 	}

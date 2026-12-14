@@ -120,7 +120,13 @@ func TestLoopbackSecurityGuardRejectsDNSRebindingBrowserOriginsAndMissingIPCHead
 	if len(focusCh) != 0 || initSaves != 0 || initCfg.WorkerName != "" {
 		t.Fatalf("expected clean initial worker handler state, saves=%d", initSaves)
 	}
+	assertLoopbackHostAllowlist(t, handler)
+	assertLoopbackOriginAndFetchMetadata(t, handler)
+	assertLoopbackMutationHeaderRequired(t, handler)
+}
 
+func assertLoopbackHostAllowlist(t *testing.T, handler http.Handler) {
+	t.Helper()
 	for _, badHost := range []string{
 		"",
 		"evil.example:17771",
@@ -138,7 +144,6 @@ func TestLoopbackSecurityGuardRejectsDNSRebindingBrowserOriginsAndMissingIPCHead
 			t.Fatalf("expected 403 Forbidden for Host=%q, got %d", badHost, rec.Code)
 		}
 	}
-
 	for _, okHost := range []string{"127.0.0.1:17771", "[::1]:17771", "localhost:17771", "127.0.0.1", "LOCALHOST"} {
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:17771/api/ping", nil)
 		req.Host = okHost
@@ -148,7 +153,10 @@ func TestLoopbackSecurityGuardRejectsDNSRebindingBrowserOriginsAndMissingIPCHead
 			t.Fatalf("expected 200 OK for loopback Host=%q, got %d (%s)", okHost, rec.Code, rec.Body.String())
 		}
 	}
+}
 
+func assertLoopbackOriginAndFetchMetadata(t *testing.T, handler http.Handler) {
+	t.Helper()
 	for _, origin := range []string{"http://127.0.0.1:17771", "https://evil.example", "null"} {
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:17771/api/status", nil)
 		req.Host = "127.0.0.1:17771"
@@ -159,7 +167,6 @@ func TestLoopbackSecurityGuardRejectsDNSRebindingBrowserOriginsAndMissingIPCHead
 			t.Fatalf("expected 403 Forbidden when Origin=%q is present on loopback IPC, got %d", origin, rec.Code)
 		}
 	}
-
 	for _, secSite := range []string{"cross-site", "same-site", "same-origin"} {
 		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:17771/api/status", nil)
 		req.Host = "127.0.0.1:17771"
@@ -170,16 +177,18 @@ func TestLoopbackSecurityGuardRejectsDNSRebindingBrowserOriginsAndMissingIPCHead
 			t.Fatalf("expected 403 Forbidden for Sec-Fetch-Site=%q, got %d", secSite, rec.Code)
 		}
 	}
-
-	reqNoneSite := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:17771/api/status", nil)
-	reqNoneSite.Host = "127.0.0.1:17771"
-	reqNoneSite.Header.Set("Sec-Fetch-Site", "none")
-	recNoneSite := httptest.NewRecorder()
-	handler.ServeHTTP(recNoneSite, reqNoneSite)
-	if recNoneSite.Code != http.StatusOK {
-		t.Fatalf("expected Sec-Fetch-Site=none allowed, got %d", recNoneSite.Code)
+	reqNone := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:17771/api/status", nil)
+	reqNone.Host = "127.0.0.1:17771"
+	reqNone.Header.Set("Sec-Fetch-Site", "none")
+	recNone := httptest.NewRecorder()
+	handler.ServeHTTP(recNone, reqNone)
+	if recNone.Code != http.StatusOK {
+		t.Fatalf("expected Sec-Fetch-Site=none allowed, got %d", recNone.Code)
 	}
+}
 
+func assertLoopbackMutationHeaderRequired(t *testing.T, handler http.Handler) {
+	t.Helper()
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
 		req := httptest.NewRequest(method, "http://127.0.0.1:17771/api/config", strings.NewReader(`{}`))
 		req.Host = "127.0.0.1:17771"
@@ -194,7 +203,13 @@ func TestLoopbackSecurityGuardRejectsDNSRebindingBrowserOriginsAndMissingIPCHead
 
 func TestWorkerHTTPPingFocusStatusAndStrictConfigPatchContracts(t *testing.T) {
 	handler, focusCh, store := newTestWorkerHandler(t)
+	assertUnitPingAndFocus(t, handler, focusCh)
+	assertUnitConfigGetAndInvalidPatches(t, handler)
+	assertUnitValidConfigPatch(t, handler, store)
+}
 
+func assertUnitPingAndFocus(t *testing.T, handler http.Handler, focusCh <-chan struct{}) {
+	t.Helper()
 	pingRec := httptest.NewRecorder()
 	pingReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:17771/api/ping", nil)
 	pingReq.Host = "127.0.0.1:17771"
@@ -229,7 +244,10 @@ func TestWorkerHTTPPingFocusStatusAndStrictConfigPatchContracts(t *testing.T) {
 	default:
 		t.Fatal("expected POST /api/focus to signal focusCh")
 	}
+}
 
+func assertUnitConfigGetAndInvalidPatches(t *testing.T, handler http.Handler) {
+	t.Helper()
 	cfgGetReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:17771/api/config", nil)
 	cfgGetReq.Host = "127.0.0.1:17771"
 	cfgGetRec := httptest.NewRecorder()
@@ -269,7 +287,10 @@ func TestWorkerHTTPPingFocusStatusAndStrictConfigPatchContracts(t *testing.T) {
 			t.Fatalf("expected 400 for invalid config patch %s, got %d (%s)", badBody, rec.Code, rec.Body.String())
 		}
 	}
+}
 
+func assertUnitValidConfigPatch(t *testing.T, handler http.Handler, store *ipcConfigStore) {
+	t.Helper()
 	validPatch := `{"workerName":"UpdatedNode","scheduleMode":"idle","idleThresholdSec":120,"language":"pt-BR","uiMode":"advanced"}`
 	patchReq := httptest.NewRequest(http.MethodPatch, "http://127.0.0.1:17771/api/config", strings.NewReader(validPatch))
 	patchReq.Host = "127.0.0.1:17771"
@@ -286,7 +307,10 @@ func TestWorkerHTTPPingFocusStatusAndStrictConfigPatchContracts(t *testing.T) {
 		t.Fatalf("unmarshal updated ConfigResponse: %v", err)
 	}
 	saves, lastCfg := store.stats()
-	if saves != 1 || updated.WorkerName != "UpdatedNode" || lastCfg.WorkerName != "UpdatedNode" || updated.ScheduleMode != "idle" || updated.IdleThresholdSec != 120 || updated.Language != "pt-BR" || updated.UIMode != "advanced" {
+	if saves != 1 || updated.WorkerName != "UpdatedNode" || lastCfg.WorkerName != "UpdatedNode" {
 		t.Fatalf("unexpected patched worker config: resp=%+v saves=%d persisted=%+v", updated, saves, lastCfg)
+	}
+	if updated.ScheduleMode != "idle" || updated.IdleThresholdSec != 120 || updated.Language != "pt-BR" || updated.UIMode != "advanced" {
+		t.Fatalf("unexpected patched schedule/locale fields: %+v", updated)
 	}
 }

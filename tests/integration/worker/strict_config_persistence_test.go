@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/mathmach/gpu-grid-worker/pkg/application/worker"
+	"github.com/mathmach/gpu-grid-worker/tests/integration/testkit"
 )
 
 func TestCorruptPersistedConfigSurfacesExplicitLastErrorWarning(t *testing.T) {
@@ -16,7 +17,7 @@ func TestCorruptPersistedConfigSurfacesExplicitLastErrorWarning(t *testing.T) {
 		t.Fatalf("write corrupt config.json: %v", err)
 	}
 
-	eng := worker.NewEngine(baseTestDeps(dir, cfgPath))
+	eng := worker.NewEngine(testkit.BaseWorkerDeps(dir, cfgPath))
 	snap := eng.Snapshot()
 	if !strings.Contains(snap.LastError, "invalid worker config.json:") {
 		t.Fatalf("expected corrupt config.json warning in LastError, got %q", snap.LastError)
@@ -30,7 +31,7 @@ func TestCorruptPersistedConfigSurfacesExplicitLastErrorWarning(t *testing.T) {
 	if err := os.WriteFile(legacyCfgPath, []byte(`{"askPer1M":0.45}`), 0o600); err != nil {
 		t.Fatalf("write legacy askPer1M config.json: %v", err)
 	}
-	legacyEng := worker.NewEngine(baseTestDeps(legacyDir, legacyCfgPath))
+	legacyEng := worker.NewEngine(testkit.BaseWorkerDeps(legacyDir, legacyCfgPath))
 	if !strings.Contains(legacyEng.Snapshot().LastError, "invalid worker config.json:") {
 		t.Fatalf("expected removed askPer1M field in config.json to surface LastError warning, got %q", legacyEng.Snapshot().LastError)
 	}

@@ -145,14 +145,12 @@ func (g *guiController) setActionError(err error) {
 		return
 	}
 	if appErr, ok := derr.AsAppError(err); ok {
-		rawMsg := strings.TrimSpace(appErr.Message)
-		translated := FormatWorkerError(g.lang, rawMsg)
-		if translated != rawMsg || appErr.Code == derr.CodeValidation || appErr.Code == derr.CodeIllegalState {
+		if translated, matched := workeri18n.TranslateWorkerMessage(g.lang, appErr.Message); matched {
 			g.uiErr = translated
 			return
 		}
 		if appErr.Code == derr.CodeUpstreamFailure {
-			g.uiErr = g.tr("Erro de conexão — reconectando automaticamente", "Connection error — retrying automatically")
+			g.uiErr = FormatWorkerError(g.lang, "Connection error - retrying automatically")
 			return
 		}
 		_, _, msg := workeri18n.LocalizeError(err, g.lang)
@@ -225,9 +223,11 @@ func (g *guiController) syncExternalConfigChanges(s worker.StatusSnapshot) {
 	}
 	g.lastCfgSig = sig
 	g.syncExternalAppearance(s)
-	syncCheckIfClean(g.idleCb, false, boolCheckVar(s.ScheduleMode == "idle"))
+	syncCheckIfClean(g.idleCb, boolCheckVar(s.ScheduleMode == "idle"))
 	syncEntryIfClean(g.idleSecEntry, &g.synced.idleSecText, strconv.Itoa(s.IdleThresholdSec))
-	if !s.Running {
+	if s.Running {
+		g.syncRunningLockedEntries(s)
+	} else {
 		g.syncStoppedEditableEntries(s)
 	}
 	g.syncExternalModelSelection(s)
@@ -243,6 +243,12 @@ func (g *guiController) syncExternalAppearance(s worker.StatusSnapshot) {
 		g.uiMode = nextUI
 		g.applyUIModeTransition(nextUI)
 	}
+}
+
+func (g *guiController) syncRunningLockedEntries(s worker.StatusSnapshot) {
+	syncEntryForce(g.gwEntry, &g.synced.gwURL, s.GatewayURL)
+	syncEntryForce(g.tokEntry, &g.synced.workerToken, s.WorkerToken)
+	syncEntryForce(g.nameEntry, &g.synced.workerName, s.WorkerName)
 }
 
 func (g *guiController) syncStoppedEditableEntries(s worker.StatusSnapshot) {

@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ import (
 const (
 	DefaultMaxArchiveEntryBytes int64 = 2 << 30
 	DefaultMaxArchiveTotalBytes int64 = 4 << 30
+	DefaultMaxArchiveEntries    int   = 10_000
 	DefaultMaxDownloadBytes     int64 = 64 << 30
 )
 
@@ -34,12 +36,14 @@ var (
 type ArchiveLimits struct {
 	MaxEntryBytes int64
 	MaxTotalBytes int64
+	MaxEntries    int
 }
 
 func DefaultArchiveLimits() ArchiveLimits {
 	return ArchiveLimits{
 		MaxEntryBytes: DefaultMaxArchiveEntryBytes,
 		MaxTotalBytes: DefaultMaxArchiveTotalBytes,
+		MaxEntries:    DefaultMaxArchiveEntries,
 	}
 }
 
@@ -53,6 +57,9 @@ func (l ArchiveLimits) normalize() ArchiveLimits {
 	}
 	if out.MaxEntryBytes > out.MaxTotalBytes {
 		out.MaxEntryBytes = out.MaxTotalBytes
+	}
+	if out.MaxEntries <= 0 {
+		out.MaxEntries = DefaultMaxArchiveEntries
 	}
 	return out
 }
@@ -174,7 +181,7 @@ func ensureModelCachedBoundedWithProgress(ctx context.Context, client *http.Clie
 	}
 	httpClient := wrapSafeHTTPClient(client, 30*time.Minute)
 	sfKey := canonicalCASPathKey(destPath) + "|" + want
-	digest, err := globalDownloadCoord.Do(sfKey, func() (string, error) {
+	digest, err := globalDownloadCoord.Do(ctx, sfKey, func(workCtx context.Context) (string, error) {
 		unlock := globalDownloadCoord.LockPath(canonicalCASPathKey(destPath))
 		defer unlock()
 		if matchesCachedDigest(destPath, want) {
@@ -182,7 +189,7 @@ func ensureModelCachedBoundedWithProgress(ctx context.Context, client *http.Clie
 		}
 		removeQuietly(destPath)
 		globalDigestMemo.Invalidate(destPath)
-		return downloadVerifiedUnderLock(ctx, httpClient, rawURL, destPath, want, maxBytes, onProgress)
+		return downloadVerifiedUnderLock(workCtx, httpClient, rawURL, destPath, want, maxBytes, onProgress)
 	})
 	if err != nil {
 		return "", "", err
@@ -213,13 +220,13 @@ func downloadVerifiedBounded(ctx context.Context, client *http.Client, rawURL, d
 	}
 	httpClient := wrapSafeHTTPClient(client, 10*time.Minute)
 	sfKey := canonicalCASPathKey(destPath) + "|" + want
-	return globalDownloadCoord.Do(sfKey, func() (string, error) {
+	return globalDownloadCoord.Do(ctx, sfKey, func(workCtx context.Context) (string, error) {
 		unlock := globalDownloadCoord.LockPath(canonicalCASPathKey(destPath))
 		defer unlock()
 		if matchesCachedDigest(destPath, want) {
 			return want, nil
 		}
-		return downloadVerifiedUnderLock(ctx, httpClient, rawURL, destPath, want, maxBytes, onProgress)
+		return downloadVerifiedUnderLock(workCtx, httpClient, rawURL, destPath, want, maxBytes, onProgress)
 	})
 }
 
@@ -467,7 +474,11 @@ func SafeJoin(destDir, entryName string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	normEntry := filepath.FromSlash(entryName)
+	slashEntry := strings.ReplaceAll(entryName, `\`, "/")
+	if strings.HasPrefix(slashEntry, "/") || isWindowsDrivePath(slashEntry) {
+		return "", derr.New(derr.CodePathTraversal, 400, "archive entry escapes destination directory: "+entryName, nil)
+	}
+	normEntry := filepath.FromSlash(slashEntry)
 	if filepath.IsAbs(normEntry) || filepath.VolumeName(normEntry) != "" || strings.HasPrefix(normEntry, string(os.PathSeparator)) {
 		return "", derr.New(derr.CodePathTraversal, 400, "archive entry escapes destination directory: "+entryName, nil)
 	}
@@ -480,6 +491,14 @@ func SafeJoin(destDir, entryName string) (string, error) {
 		return "", derr.New(derr.CodePathTraversal, 400, "archive entry escapes destination directory: "+entryName, nil)
 	}
 	return cleanTarget, nil
+}
+
+func isWindowsDrivePath(p string) bool {
+	if len(p) < 2 || p[1] != ':' {
+		return false
+	}
+	c := p[0]
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 func isWithinAbsRoot(absRoot, absTarget string) bool {
@@ -515,7 +534,10 @@ func ExtractZipSafeWithLimits(archivePath, destDir string, limits ArchiveLimits)
 	defer closeBodyQuietly(zr)
 
 	var totalWritten int64
-	for _, zf := range zr.File {
+	for idx, zf := range zr.File {
+		if idx >= normLimits.MaxEntries {
+			return derr.New(derr.CodeValidation, 413, "archive entry count limit exceeded", nil)
+		}
 		n, err := extractZipEntryRoot(root, absRoot, zf, normLimits, totalWritten)
 		if err != nil {
 			return err
@@ -585,24 +607,202 @@ func ensureSingleDirNoSymlink(root *os.Root, absRoot, rel string) error {
 	return nil
 }
 
-func extractZipEntryRoot(root *os.Root, absRoot string, zf *zip.File, limits ArchiveLimits, totalSoFar int64) (int64, error) {
+func ValidateZipStreamWithLimits(r io.ReaderAt, size int64, limits ArchiveLimits) error {
+	normLimits := limits.normalize()
+	zr, err := zip.NewReader(r, size)
+	if err != nil {
+		return err
+	}
+	var totalWritten int64
+	for idx, zf := range zr.File {
+		if idx >= normLimits.MaxEntries {
+			return derr.New(derr.CodeValidation, 413, "archive entry count limit exceeded", nil)
+		}
+		_, _, isDir, vErr := validateZipEntryMetadata("virtual-archive-root", zf, normLimits, totalWritten)
+		if vErr != nil {
+			return vErr
+		}
+		if !isDir {
+			totalWritten += int64(zf.UncompressedSize64)
+		}
+	}
+	return nil
+}
+
+func ValidateTarGzStreamWithLimits(r io.Reader, limits ArchiveLimits) error {
+	normLimits := limits.normalize()
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return err
+	}
+	defer closeBodyQuietly(gz)
+
+	tr := tar.NewReader(gz)
+	var totalWritten int64
+	entryCount := 0
+	virtualSymlinks := make(map[string]string)
+	for {
+		hdr, nextErr := tr.Next()
+		if nextErr == io.EOF {
+			return verifyAllVirtualSymlinks(virtualSymlinks)
+		}
+		if nextErr != nil {
+			return nextErr
+		}
+		entryCount++
+		if entryCount > normLimits.MaxEntries {
+			return derr.New(derr.CodeValidation, 413, "archive entry count limit exceeded", nil)
+		}
+		n, vErr := validateVirtualTarEntry("virtual-archive-root", hdr, normLimits, totalWritten, virtualSymlinks)
+		if vErr != nil {
+			return vErr
+		}
+		totalWritten += n
+	}
+}
+
+func validateVirtualTarEntry(
+	virtualRoot string,
+	hdr *tar.Header,
+	limits ArchiveLimits,
+	totalSoFar int64,
+	virtualSymlinks map[string]string,
+) (int64, error) {
+	relPath, skip, err := validateTarHeaderCommon(virtualRoot, hdr)
+	if err != nil || skip {
+		return 0, err
+	}
+	switch hdr.Typeflag {
+	case tar.TypeDir:
+		return 0, nil
+	case tar.TypeReg, tar.TypeRegA:
+		return validateTarRegularSize(hdr, limits, totalSoFar)
+	case tar.TypeSymlink:
+		if err := validateRelativeSymlinkTarget(hdr.Linkname); err != nil {
+			return 0, err
+		}
+		slashRel := filepath.ToSlash(relPath)
+		if _, err := resolveVirtualSymlinkTarget(virtualSymlinks, path.Dir(slashRel), hdr.Linkname, maxTarSymlinkHops); err != nil {
+			return 0, err
+		}
+		virtualSymlinks[slashRel] = hdr.Linkname
+		return 0, nil
+	case tar.TypeLink:
+		return 0, derr.New(derr.CodePathTraversal, 400, "hard links in tar archives are forbidden: "+hdr.Name, nil)
+	default:
+		return 0, derr.New(derr.CodePathTraversal, 400, "unsupported special tar entry type: "+hdr.Name, nil)
+	}
+}
+
+func validateTarHeaderCommon(absRoot string, hdr *tar.Header) (string, bool, error) {
+	if hdr.Typeflag == tar.TypeXHeader || hdr.Typeflag == tar.TypeXGlobalHeader {
+		return "", true, nil
+	}
+	relPath, err := sanitizeRelativeArchiveName(absRoot, hdr.Name)
+	if err != nil {
+		return "", false, err
+	}
+	if relPath == "." {
+		return ".", true, nil
+	}
+	return relPath, false, nil
+}
+
+func validateTarRegularSize(hdr *tar.Header, limits ArchiveLimits, totalSoFar int64) (int64, error) {
+	allowed := allowedRemainingEntryBytes(limits, totalSoFar)
+	if allowed < 0 || hdr.Size < 0 || hdr.Size > allowed {
+		return 0, derr.New(derr.CodeValidation, 413, "archive decompression limit exceeded", nil)
+	}
+	return hdr.Size, nil
+}
+
+func verifyAllVirtualSymlinks(virtualSymlinks map[string]string) error {
+	for linkPath, linkTarget := range virtualSymlinks {
+		if _, err := resolveVirtualSymlinkTarget(virtualSymlinks, path.Dir(linkPath), linkTarget, maxTarSymlinkHops); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resolveVirtualSymlinkTarget(virtualSymlinks map[string]string, startDir, rawTarget string, hopsLeft int) (string, error) {
+	cur := cleanVirtualSlashDir(startDir)
+	for _, seg := range splitSymlinkSegments(rawTarget) {
+		next, err := advanceVirtualSymlinkStep(virtualSymlinks, cur, seg, hopsLeft)
+		if err != nil {
+			return "", err
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
+func cleanVirtualSlashDir(dir string) string {
+	cleaned := path.Clean(strings.TrimSpace(dir))
+	if cleaned == "" {
+		return "."
+	}
+	return cleaned
+}
+
+func advanceVirtualSymlinkStep(virtualSymlinks map[string]string, cur, seg string, hopsLeft int) (string, error) {
+	if seg == "" || seg == "." {
+		return cur, nil
+	}
+	if seg == ".." {
+		if cur == "." || cur == ".." || strings.HasPrefix(cur, "../") {
+			return "", derr.New(derr.CodePathTraversal, 400, "symlink traversal escapes destination root", nil)
+		}
+		return path.Dir(cur), nil
+	}
+	if strings.ContainsAny(seg, `/\:`+"\x00") {
+		return "", derr.New(derr.CodePathTraversal, 400, "invalid symlink segment: "+seg, nil)
+	}
+	cand := seg
+	if cur != "." {
+		cand = cur + "/" + seg
+	}
+	if linkTarget, exists := virtualSymlinks[cand]; exists {
+		if hopsLeft <= 0 {
+			return "", derr.New(derr.CodePathTraversal, 400, "symlink hop depth exceeded", nil)
+		}
+		if err := validateRelativeSymlinkTarget(linkTarget); err != nil {
+			return "", err
+		}
+		return resolveVirtualSymlinkTarget(virtualSymlinks, cur, linkTarget, hopsLeft-1)
+	}
+	return cand, nil
+}
+
+func validateZipEntryMetadata(absRoot string, zf *zip.File, limits ArchiveLimits, totalSoFar int64) (string, int64, bool, error) {
 	relPath, err := sanitizeRelativeArchiveName(absRoot, zf.Name)
 	if err != nil {
-		return 0, err
+		return "", 0, false, err
 	}
 	mode := zf.Mode()
 	if mode&os.ModeSymlink != 0 {
-		return 0, derr.New(derr.CodePathTraversal, 400, "symlinks in zip archives are forbidden: "+zf.Name, nil)
+		return "", 0, false, derr.New(derr.CodePathTraversal, 400, "symlinks in zip archives are forbidden: "+zf.Name, nil)
 	}
 	if relPath == "." || zf.FileInfo().IsDir() {
-		return 0, mkdirAllInRoot(root, absRoot, relPath)
+		return relPath, 0, true, nil
 	}
 	if !mode.IsRegular() {
-		return 0, derr.New(derr.CodePathTraversal, 400, "irregular entries in zip archives are forbidden: "+zf.Name, nil)
+		return "", 0, false, derr.New(derr.CodePathTraversal, 400, "irregular entries in zip archives are forbidden: "+zf.Name, nil)
 	}
 	allowed := allowedRemainingEntryBytes(limits, totalSoFar)
 	if allowed < 0 || zf.UncompressedSize64 > uint64(allowed) {
-		return 0, derr.New(derr.CodeValidation, 413, "archive decompression limit exceeded", nil)
+		return "", 0, false, derr.New(derr.CodeValidation, 413, "archive decompression limit exceeded", nil)
+	}
+	return relPath, allowed, false, nil
+}
+
+func extractZipEntryRoot(root *os.Root, absRoot string, zf *zip.File, limits ArchiveLimits, totalSoFar int64) (int64, error) {
+	relPath, allowed, isDir, err := validateZipEntryMetadata(absRoot, zf, limits, totalSoFar)
+	if err != nil {
+		return 0, err
+	}
+	if isDir {
+		return 0, mkdirAllInRoot(root, absRoot, relPath)
 	}
 	if err := mkdirAllInRoot(root, absRoot, filepath.Dir(relPath)); err != nil {
 		return 0, err
@@ -613,7 +813,7 @@ func extractZipEntryRoot(root *os.Root, absRoot string, zf *zip.File, limits Arc
 	}
 	defer closeBodyQuietly(rc)
 
-	return copyBoundedToRootFile(root, relPath, rc, sanitizeArchiveFileMode(mode), allowed)
+	return copyBoundedToRootFile(root, relPath, rc, sanitizeArchiveFileMode(zf.Mode()), allowed)
 }
 
 func sanitizeArchiveFileMode(mode os.FileMode) os.FileMode {
@@ -692,6 +892,7 @@ func ExtractTarGzSafeWithLimits(archivePath, destDir string, limits ArchiveLimit
 
 func extractTarStreamBounded(root *os.Root, tr *tar.Reader, absRoot string, limits ArchiveLimits) error {
 	var totalWritten int64
+	entryCount := 0
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -699,6 +900,10 @@ func extractTarStreamBounded(root *os.Root, tr *tar.Reader, absRoot string, limi
 		}
 		if err != nil {
 			return err
+		}
+		entryCount++
+		if entryCount > limits.MaxEntries {
+			return derr.New(derr.CodeValidation, 413, "archive entry count limit exceeded", nil)
 		}
 		n, err := extractTarEntryRoot(root, tr, hdr, absRoot, limits, totalWritten)
 		if err != nil {
@@ -709,15 +914,9 @@ func extractTarStreamBounded(root *os.Root, tr *tar.Reader, absRoot string, limi
 }
 
 func extractTarEntryRoot(root *os.Root, tr *tar.Reader, hdr *tar.Header, absRoot string, limits ArchiveLimits, totalSoFar int64) (int64, error) {
-	if hdr.Typeflag == tar.TypeXHeader || hdr.Typeflag == tar.TypeXGlobalHeader {
-		return 0, nil
-	}
-	relPath, err := sanitizeRelativeArchiveName(absRoot, hdr.Name)
-	if err != nil {
+	relPath, skip, err := validateTarHeaderCommon(absRoot, hdr)
+	if err != nil || skip {
 		return 0, err
-	}
-	if relPath == "." {
-		return 0, nil
 	}
 	switch hdr.Typeflag {
 	case tar.TypeDir:
@@ -734,10 +933,10 @@ func extractTarEntryRoot(root *os.Root, tr *tar.Reader, hdr *tar.Header, absRoot
 }
 
 func extractTarRegularFileRoot(root *os.Root, tr *tar.Reader, hdr *tar.Header, absRoot, relPath string, limits ArchiveLimits, totalSoFar int64) (int64, error) {
-	allowed := allowedRemainingEntryBytes(limits, totalSoFar)
-	if allowed < 0 || hdr.Size < 0 || hdr.Size > allowed {
-		return 0, derr.New(derr.CodeValidation, 413, "archive decompression limit exceeded", nil)
+	if _, err := validateTarRegularSize(hdr, limits, totalSoFar); err != nil {
+		return 0, err
 	}
+	allowed := allowedRemainingEntryBytes(limits, totalSoFar)
 	if err := mkdirAllInRoot(root, absRoot, filepath.Dir(relPath)); err != nil {
 		return 0, err
 	}

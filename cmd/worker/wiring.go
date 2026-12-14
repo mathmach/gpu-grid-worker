@@ -23,6 +23,10 @@ func (a rpcSupervisorAdapter) SpawnRPC(ctx context.Context, runtimeDir, cacheDir
 	return a.inner.SpawnRPCServer(ctx, runtimeDir, cacheDir, gpus, port)
 }
 
+func (a rpcSupervisorAdapter) SpawnBoundRPC(ctx context.Context, runtimeDir, cacheDir string, gpus []protocol.GpuInfo, port int) (worker.BoundProcess, error) {
+	return a.inner.SpawnRPCServer(ctx, runtimeDir, cacheDir, gpus, port)
+}
+
 type soloSupervisorAdapter struct {
 	inner *engines.CompositeSoloSupervisor
 }
@@ -36,6 +40,10 @@ func (a soloSupervisorAdapter) SetEnabledBackends(backends []string) {
 }
 
 func (a soloSupervisorAdapter) SpawnSolo(ctx context.Context, s worker.SoloEngineSpec) (worker.RunningRPCProcess, error) {
+	return a.SpawnSoloPool(ctx, s)
+}
+
+func (a soloSupervisorAdapter) SpawnSoloPool(ctx context.Context, s worker.SoloEngineSpec) (worker.SoloPoolProcess, error) {
 	var mmproj, vocoder string
 	if len(s.ComponentPaths) > 0 {
 		mmproj = s.ComponentPaths[string(nodecore.RoleMMProj)]
@@ -43,7 +51,7 @@ func (a soloSupervisorAdapter) SpawnSolo(ctx context.Context, s worker.SoloEngin
 	}
 	return a.inner.SpawnSoloServer(ctx, llama.SoloLaunchSpec{
 		ModelPath: s.ModelPath, MMProjPath: mmproj, VocoderPath: vocoder,
-		Task: s.Task, TargetBackend: s.TargetBackend, RuntimeDir: s.RuntimeDir,
+		Task: string(s.Task), TargetBackend: string(s.TargetBackend), RuntimeDir: s.RuntimeDir,
 		ListenPort: s.ListenPort, ContextLength: s.ContextLength, ParallelSlots: s.ParallelSlots,
 		PoolVRAMMiB: s.PoolVRAMMiB, TotalGPUs: s.TotalGPUs, RPCEndpoints: s.RPCEndpoints,
 		TensorWeights: s.TensorWeights, GPUs: s.GPUs, ComponentPaths: s.ComponentPaths,
@@ -58,14 +66,29 @@ func (a tunnelDialerAdapter) Dial(ctx context.Context, wsURL string) (worker.Tun
 	return a.inner.DialWorkerSocket(ctx, wsURL)
 }
 
-func buildWorkerEngine(bootCfg workerconfig.WorkerConfig, hw worker.HardwareInspector, runtimeFS worker.RuntimeFS, logger *slog.Logger) *worker.Engine {
+func (a tunnelDialerAdapter) DialKeepalive(ctx context.Context, wsURL string) (worker.TunnelSocket, worker.TunnelKeepalive, error) {
+	conn, err := a.inner.DialWorkerSocket(ctx, wsURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, conn, nil
+}
+
+type RuntimeHostFS interface {
+	worker.RuntimeFS
+	worker.HostInfoPort
+}
+
+func buildWorkerEngine(bootCfg workerconfig.WorkerConfig, hw worker.HardwareInspector, runtimeFS RuntimeHostFS, logger *slog.Logger) *worker.Engine {
 	casAdapter := cas.NewWorkerCASAdapter(cas.NewRuntimeArchiveVerifier(), nil)
 	gatewayCli := cas.NewGatewayClient()
 	loopbackTransport := tunnel.NewLoopbackTransport()
-	soloSup := engines.NewCompositeSoloSupervisor(engines.CompositeSoloConfig{
+	rpcAdapter := rpcSupervisorAdapter{inner: llama.NewRPCSupervisor()}
+	soloAdapter := soloSupervisorAdapter{inner: engines.NewCompositeSoloSupervisor(engines.CompositeSoloConfig{
 		DataDir: bootCfg.DataDir, RuntimeFS: runtimeFS, EnabledBackends: bootCfg.EnabledBackends,
 		BaseEnv: workerconfig.BuildSubprocessEnv(nil, "", ""), BootTimeout: bootCfg.SoloEngineBootTimeout,
-	})
+	})}
+	tunnelAdapter := tunnelDialerAdapter{inner: tunnel.NewWSClientDialer()}
 	var bootBackends []string
 	if bootCfg.EnabledBackendsExplicit {
 		bootBackends = bootCfg.EnabledBackends
@@ -84,11 +107,11 @@ func buildWorkerEngine(bootCfg workerconfig.WorkerConfig, hw worker.HardwareInsp
 			ControlPort:     bootCfg.ControlPort, SoloEngineBootTimeout: bootCfg.SoloEngineBootTimeout,
 		},
 		Hardware: hw, Idle: idle.NewOSIdleDetector(),
-		RPC: rpcSupervisorAdapter{inner: llama.NewRPCSupervisor()}, Solo: soloSupervisorAdapter{inner: soloSup},
-		Tunnel: tunnelDialerAdapter{inner: tunnel.NewWSClientDialer()}, Archive: casAdapter,
+		RPC: rpcAdapter, BoundRPC: rpcAdapter, Solo: soloAdapter, SoloPool: soloAdapter, BackendFilter: soloAdapter,
+		Tunnel: tunnelAdapter, TunnelKeepalive: tunnelAdapter, Archive: casAdapter,
 		ModelCache: casAdapter, CacheInventory: casAdapter,
 		ConfigStore:   workerconfig.NewWorkerConfigStore(bootCfg.DataDir, bootCfg.ConfigPath),
 		GatewayClient: gatewayCli, Portal: gatewayCli, Bootstrap: gatewayCli, Browser: cas.NewOSBrowserLauncher(),
-		RuntimeFS: runtimeFS, Loopback: loopbackTransport, LoopbackRelay: loopbackTransport, Logger: logger,
+		RuntimeFS: runtimeFS, HostInfo: runtimeFS, Loopback: loopbackTransport, LoopbackRelay: loopbackTransport, Logger: logger,
 	})
 }

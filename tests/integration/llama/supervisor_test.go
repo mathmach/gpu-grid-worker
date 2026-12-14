@@ -12,10 +12,11 @@ import (
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/nodecore"
 	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/llama"
 	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/resilience"
+	"github.com/mathmach/gpu-grid-worker/tests/integration/testkit"
 )
 
 func TestLlamaSubprocessHelper(t *testing.T) {
-	mode := extractTestHelperMode(os.Args)
+	mode := testkit.ExtractHelperMode(os.Args)
 	switch mode {
 	case "hold":
 		holdTimer := time.NewTimer(30 * time.Second)
@@ -29,15 +30,6 @@ func TestLlamaSubprocessHelper(t *testing.T) {
 		}
 		os.Exit(1)
 	}
-}
-
-func extractTestHelperMode(args []string) string {
-	for i := 0; i < len(args)-1; i++ {
-		if args[i] == "--" {
-			return args[i+1]
-		}
-	}
-	return ""
 }
 
 func TestSupervisedProcessJobObjectAndConcurrentStopRaceFree(t *testing.T) {
@@ -69,11 +61,7 @@ func TestSupervisedProcessJobObjectAndConcurrentStopRaceFree(t *testing.T) {
 	}
 	wg.Wait()
 
-	select {
-	case <-proc.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatalf("expected supervised child process terminated promptly")
-	}
+	testkit.AwaitSignal(t, proc.Done(), 2*time.Second, "supervised child process termination")
 }
 
 func TestCrashingSubprocessTripsPoolBootCircuitBreaker(t *testing.T) {
@@ -95,7 +83,7 @@ func TestCrashingSubprocessTripsPoolBootCircuitBreaker(t *testing.T) {
 			t.Fatalf("unexpected start error before breaker opened: %v", startErr)
 		}
 		t.Cleanup(proc.Stop)
-		<-proc.Done()
+		testkit.AwaitSignal(t, proc.Done(), 3*time.Second, "crashing subprocess exit")
 		if !strings.Contains(proc.StderrTail(), "fatal model load failure") {
 			t.Fatalf("expected crash stderr captured, got %q", proc.StderrTail())
 		}
@@ -194,7 +182,7 @@ func TestUnverifiedZeroExitSubprocessTripsPoolBootCircuitBreaker(t *testing.T) {
 			t.Fatalf("unexpected start error before breaker opened: %v", startErr)
 		}
 		t.Cleanup(proc.Stop)
-		<-proc.Done()
+		testkit.AwaitSignal(t, proc.Done(), 3*time.Second, "exit0 subprocess exit")
 	}
 
 	thirdProc, thirdErr := llama.StartSupervisedProcess(context.Background(), llama.ProcessLaunchConfig{

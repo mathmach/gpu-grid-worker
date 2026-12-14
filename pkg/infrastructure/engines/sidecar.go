@@ -30,22 +30,87 @@ type SidecarConfig struct {
 	StartupTimeout time.Duration
 }
 
+type sidecarFactoryBase struct {
+	cfg        SidecarConfig
+	backend    nodecore.EngineBackend
+	procName   string
+	missingMsg string
+	formats    []nodecore.ModelFormat
+	buildArgs  func(nodecore.PoolLaunchSpec) ([]string, error)
+}
+
+func (f *sidecarFactoryBase) SupportsFormat(format nodecore.ModelFormat) bool {
+	if f == nil {
+		return false
+	}
+	for _, allowed := range f.formats {
+		if format == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *sidecarFactoryBase) IsReady() bool {
+	return f != nil && isExecutableFileReady(f.cfg.BinaryPath)
+}
+
+func (f *sidecarFactoryBase) SpawnPool(ctx context.Context, spec nodecore.PoolLaunchSpec) (nodecore.RunningPoolProcess, error) {
+	return f.spawnWithReadiness(ctx, spec, llama.ReadinessNone, 0, false)
+}
+
+func (f *sidecarFactoryBase) spawnWithReadiness(
+	ctx context.Context,
+	spec nodecore.PoolLaunchSpec,
+	readiness llama.ReadinessMode,
+	timeout time.Duration,
+	markBoot bool,
+) (*llama.SupervisedProcess, error) {
+	if f == nil {
+		return nil, derr.New(derr.CodeValidation, 400, "sidecar binary is not configured or missing", nil)
+	}
+	return launchSidecarSubprocess(ctx, f.cfg, f.backend, f.procName, f.missingMsg, spec, readiness, timeout, markBoot, f.buildArgs)
+}
+
 type SafetensorsSidecarFactory struct {
-	cfg SidecarConfig
+	sidecarFactoryBase
 }
 
 var _ nodecore.InferenceBackendFactory = (*SafetensorsSidecarFactory)(nil)
 
 func NewSafetensorsSidecarFactory(cfg SidecarConfig) *SafetensorsSidecarFactory {
-	return &SafetensorsSidecarFactory{cfg: normalizeSidecarConfig(cfg)}
+	f := &SafetensorsSidecarFactory{}
+	f.sidecarFactoryBase = sidecarFactoryBase{
+		cfg:        normalizeSidecarConfig(cfg),
+		backend:    nodecore.BackendSafetensors,
+		procName:   "safetensors_sidecar",
+		missingMsg: "safetensors sidecar binary is not configured or missing",
+		formats:    []nodecore.ModelFormat{nodecore.FormatSafetensors, nodecore.FormatDirectory},
+		buildArgs:  f.BuildArgs,
+	}
+	return f
 }
 
 func (f *SafetensorsSidecarFactory) SupportsFormat(format nodecore.ModelFormat) bool {
-	return format == nodecore.FormatSafetensors || format == nodecore.FormatDirectory
+	return f != nil && f.sidecarFactoryBase.SupportsFormat(format)
 }
 
 func (f *SafetensorsSidecarFactory) IsReady() bool {
-	return f != nil && isExecutableFileReady(f.cfg.BinaryPath)
+	return f != nil && f.sidecarFactoryBase.IsReady()
+}
+
+func (f *SafetensorsSidecarFactory) SpawnPool(ctx context.Context, spec nodecore.PoolLaunchSpec) (nodecore.RunningPoolProcess, error) {
+	if f == nil {
+		return nil, derr.New(derr.CodeValidation, 400, "safetensors sidecar binary is not configured or missing", nil)
+	}
+	return f.sidecarFactoryBase.SpawnPool(ctx, spec)
+}
+
+func (f *SafetensorsSidecarFactory) spawnWithReadiness(ctx context.Context, spec nodecore.PoolLaunchSpec, readiness llama.ReadinessMode, timeout time.Duration, markBoot bool) (*llama.SupervisedProcess, error) {
+	if f == nil {
+		return nil, derr.New(derr.CodeValidation, 400, "safetensors sidecar binary is not configured or missing", nil)
+	}
+	return f.sidecarFactoryBase.spawnWithReadiness(ctx, spec, readiness, timeout, markBoot)
 }
 
 func (f *SafetensorsSidecarFactory) BuildArgs(spec nodecore.PoolLaunchSpec) ([]string, error) {
@@ -71,39 +136,45 @@ func (f *SafetensorsSidecarFactory) BuildArgs(spec nodecore.PoolLaunchSpec) ([]s
 	return args, nil
 }
 
-func (f *SafetensorsSidecarFactory) SpawnPool(ctx context.Context, spec nodecore.PoolLaunchSpec) (nodecore.RunningPoolProcess, error) {
-	return f.spawnWithReadiness(ctx, spec, llama.ReadinessNone, 0, false)
-}
-
-func (f *SafetensorsSidecarFactory) spawnWithReadiness(
-	ctx context.Context,
-	spec nodecore.PoolLaunchSpec,
-	readiness llama.ReadinessMode,
-	timeout time.Duration,
-	markBoot bool,
-) (*llama.SupervisedProcess, error) {
-	if f == nil {
-		return nil, derr.New(derr.CodeValidation, 400, "safetensors sidecar binary is not configured or missing", nil)
-	}
-	return launchSidecarSubprocess(ctx, f.cfg, nodecore.BackendSafetensors, "safetensors_sidecar", "safetensors sidecar binary is not configured or missing", spec, readiness, timeout, markBoot, f.BuildArgs)
-}
-
 type ONNXGenAIFactory struct {
-	cfg SidecarConfig
+	sidecarFactoryBase
 }
 
 var _ nodecore.InferenceBackendFactory = (*ONNXGenAIFactory)(nil)
 
 func NewONNXGenAIFactory(cfg SidecarConfig) *ONNXGenAIFactory {
-	return &ONNXGenAIFactory{cfg: normalizeSidecarConfig(cfg)}
+	f := &ONNXGenAIFactory{}
+	f.sidecarFactoryBase = sidecarFactoryBase{
+		cfg:        normalizeSidecarConfig(cfg),
+		backend:    nodecore.BackendONNXRuntime,
+		procName:   "onnx_genai",
+		missingMsg: "onnx_genai sidecar binary is not configured or missing",
+		formats:    []nodecore.ModelFormat{nodecore.FormatONNX, nodecore.FormatDirectory},
+		buildArgs:  f.BuildArgs,
+	}
+	return f
 }
 
 func (f *ONNXGenAIFactory) SupportsFormat(format nodecore.ModelFormat) bool {
-	return format == nodecore.FormatONNX || format == nodecore.FormatDirectory
+	return f != nil && f.sidecarFactoryBase.SupportsFormat(format)
 }
 
 func (f *ONNXGenAIFactory) IsReady() bool {
-	return f != nil && isExecutableFileReady(f.cfg.BinaryPath)
+	return f != nil && f.sidecarFactoryBase.IsReady()
+}
+
+func (f *ONNXGenAIFactory) SpawnPool(ctx context.Context, spec nodecore.PoolLaunchSpec) (nodecore.RunningPoolProcess, error) {
+	if f == nil {
+		return nil, derr.New(derr.CodeValidation, 400, "onnx_genai sidecar binary is not configured or missing", nil)
+	}
+	return f.sidecarFactoryBase.SpawnPool(ctx, spec)
+}
+
+func (f *ONNXGenAIFactory) spawnWithReadiness(ctx context.Context, spec nodecore.PoolLaunchSpec, readiness llama.ReadinessMode, timeout time.Duration, markBoot bool) (*llama.SupervisedProcess, error) {
+	if f == nil {
+		return nil, derr.New(derr.CodeValidation, 400, "onnx_genai sidecar binary is not configured or missing", nil)
+	}
+	return f.sidecarFactoryBase.spawnWithReadiness(ctx, spec, readiness, timeout, markBoot)
 }
 
 func (f *ONNXGenAIFactory) BuildArgs(spec nodecore.PoolLaunchSpec) ([]string, error) {
@@ -128,39 +199,38 @@ func (f *ONNXGenAIFactory) BuildArgs(spec nodecore.PoolLaunchSpec) ([]string, er
 	return args, nil
 }
 
-func (f *ONNXGenAIFactory) SpawnPool(ctx context.Context, spec nodecore.PoolLaunchSpec) (nodecore.RunningPoolProcess, error) {
-	return f.spawnWithReadiness(ctx, spec, llama.ReadinessNone, 0, false)
-}
-
-func (f *ONNXGenAIFactory) spawnWithReadiness(
-	ctx context.Context,
-	spec nodecore.PoolLaunchSpec,
-	readiness llama.ReadinessMode,
-	timeout time.Duration,
-	markBoot bool,
-) (*llama.SupervisedProcess, error) {
-	if f == nil {
-		return nil, derr.New(derr.CodeValidation, 400, "onnx_genai sidecar binary is not configured or missing", nil)
-	}
-	return launchSidecarSubprocess(ctx, f.cfg, nodecore.BackendONNXRuntime, "onnx_genai", "onnx_genai sidecar binary is not configured or missing", spec, readiness, timeout, markBoot, f.BuildArgs)
-}
-
 type diffusionSidecarFactory struct {
-	cfg SidecarConfig
+	sidecarFactoryBase
 }
 
 var _ nodecore.InferenceBackendFactory = (*diffusionSidecarFactory)(nil)
 
 func newDiffusionSidecarFactory(cfg SidecarConfig) *diffusionSidecarFactory {
-	return &diffusionSidecarFactory{cfg: normalizeSidecarConfig(cfg)}
+	f := &diffusionSidecarFactory{}
+	f.sidecarFactoryBase = sidecarFactoryBase{
+		cfg:        normalizeSidecarConfig(cfg),
+		backend:    nodecore.BackendDiffusionSidecar,
+		procName:   "diffusion_sidecar",
+		missingMsg: "diffusion_sidecar binary is not configured or missing",
+		formats:    []nodecore.ModelFormat{nodecore.FormatSafetensors, nodecore.FormatPyTorch, nodecore.FormatDirectory},
+		buildArgs:  f.BuildArgs,
+	}
+	return f
 }
 
 func (f *diffusionSidecarFactory) SupportsFormat(format nodecore.ModelFormat) bool {
-	return format == nodecore.FormatSafetensors || format == nodecore.FormatPyTorch || format == nodecore.FormatDirectory
+	return f != nil && f.sidecarFactoryBase.SupportsFormat(format)
 }
 
 func (f *diffusionSidecarFactory) IsReady() bool {
-	return f != nil && isExecutableFileReady(f.cfg.BinaryPath)
+	return f != nil && f.sidecarFactoryBase.IsReady()
+}
+
+func (f *diffusionSidecarFactory) spawnWithReadiness(ctx context.Context, spec nodecore.PoolLaunchSpec, readiness llama.ReadinessMode, timeout time.Duration, markBoot bool) (*llama.SupervisedProcess, error) {
+	if f == nil {
+		return nil, derr.New(derr.CodeValidation, 400, "diffusion_sidecar binary is not configured or missing", nil)
+	}
+	return f.sidecarFactoryBase.spawnWithReadiness(ctx, spec, readiness, timeout, markBoot)
 }
 
 func (f *diffusionSidecarFactory) BuildArgs(spec nodecore.PoolLaunchSpec) ([]string, error) {
@@ -177,23 +247,6 @@ func (f *diffusionSidecarFactory) BuildArgs(spec nodecore.PoolLaunchSpec) ([]str
 	}
 	args = append(args, f.cfg.ExtraArgs...)
 	return args, nil
-}
-
-func (f *diffusionSidecarFactory) SpawnPool(ctx context.Context, spec nodecore.PoolLaunchSpec) (nodecore.RunningPoolProcess, error) {
-	return f.spawnWithReadiness(ctx, spec, llama.ReadinessNone, 0, false)
-}
-
-func (f *diffusionSidecarFactory) spawnWithReadiness(
-	ctx context.Context,
-	spec nodecore.PoolLaunchSpec,
-	readiness llama.ReadinessMode,
-	timeout time.Duration,
-	markBoot bool,
-) (*llama.SupervisedProcess, error) {
-	if f == nil {
-		return nil, derr.New(derr.CodeValidation, 400, "diffusion_sidecar binary is not configured or missing", nil)
-	}
-	return launchSidecarSubprocess(ctx, f.cfg, nodecore.BackendDiffusionSidecar, "diffusion_sidecar", "diffusion_sidecar binary is not configured or missing", spec, readiness, timeout, markBoot, f.BuildArgs)
 }
 
 func normalizeSidecarConfig(cfg SidecarConfig) SidecarConfig {

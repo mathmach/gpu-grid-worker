@@ -19,12 +19,12 @@ const (
 	LangEN   = "en"
 )
 
-type msgPair struct {
+type MsgPair struct {
 	EN string
 	PT string
 }
 
-var errorCatalog = map[derr.Code]msgPair{
+var errorCatalog = map[derr.Code]MsgPair{
 	derr.CodeValidation:             {EN: "Invalid request parameters.", PT: "Parâmetros da requisição inválidos."},
 	derr.CodeInvalidCredentials:     {EN: "Invalid authentication credentials.", PT: "Credenciais de autenticação inválidas."},
 	derr.CodeUnauthorized:           {EN: "Authentication required.", PT: "Autenticação obrigatória."},
@@ -43,7 +43,11 @@ var errorCatalog = map[derr.Code]msgPair{
 	derr.CodeInternal:               {EN: "Internal worker error.", PT: "Erro interno do Worker."},
 }
 
-func normalizeLang(raw string) string {
+func BaseErrorCatalog() map[derr.Code]MsgPair {
+	return maps.Clone(errorCatalog)
+}
+
+func NormalizeLang(raw string) string {
 	clean := strings.ReplaceAll(strings.TrimSpace(raw), "_", "-")
 	if clean == "" {
 		return ""
@@ -73,64 +77,109 @@ func ResolveLang(req *http.Request) string {
 		cookieLang = c.Value
 	}
 	return cmp.Or(
-		normalizeLang(req.Header.Get("X-Language")),
-		normalizeLang(req.URL.Query().Get("lang")),
-		normalizeLang(cookieLang),
-		normalizeLang(req.Header.Get("Accept-Language")),
+		NormalizeLang(req.Header.Get("X-Language")),
+		NormalizeLang(req.URL.Query().Get("lang")),
+		NormalizeLang(cookieLang),
+		NormalizeLang(req.Header.Get("Accept-Language")),
 		LangEN,
 	)
 }
 
 func LocalizeError(err error, lang string) (int, string, string) {
+	return LocalizeWithCatalog(err, lang, errorCatalog, formatWorkerCatalogParam)
+}
+
+func LocalizeWithCatalog(
+	err error,
+	lang string,
+	catalog map[derr.Code]MsgPair,
+	paramFormatter func(*derr.AppError, string) string,
+) (int, string, string) {
 	if err == nil {
 		return http.StatusOK, "", ""
 	}
-	normLang := cmp.Or(normalizeLang(lang), LangEN)
+	if len(catalog) == 0 {
+		catalog = errorCatalog
+	}
+	normLang := cmp.Or(NormalizeLang(lang), LangEN)
 	appErr, ok := derr.AsAppError(err)
 	if !ok {
-		pair := errorCatalog[derr.CodeInternal]
-		if normLang == LangPTBR {
-			return http.StatusInternalServerError, string(derr.CodeInternal), pair.PT
-		}
-		return http.StatusInternalServerError, string(derr.CodeInternal), pair.EN
+		return http.StatusInternalServerError, string(derr.CodeInternal), selectCatalogPair(catalog, derr.CodeInternal, normLang)
 	}
 	status := derr.StatusOf(err)
-	msg := formatCatalogMessage(appErr, normLang)
-	return status, string(appErr.Code), msg
+	return status, string(appErr.Code), formatWithCatalog(appErr, normLang, catalog, paramFormatter)
 }
 
-func formatCatalogMessage(appErr *derr.AppError, lang string) string {
+func formatWorkerCatalogParam(appErr *derr.AppError, lang string) string {
 	if appErr.Code == derr.CodeIllegalState && len(appErr.Params) > 0 {
-		if specific := formatIllegalStateParam(appErr.Params, lang); specific != "" {
+		if specific := FormatIllegalStateParam(appErr.Params, lang); specific != "" {
 			return specific
 		}
 	}
-	pair, exists := errorCatalog[appErr.Code]
-	if !exists {
-		if lang == LangPTBR {
-			return errorCatalog[derr.CodeInternal].PT
+	if lang == LangPTBR {
+		if translated, ok := TranslateWorkerMessage(lang, appErr.Message); ok {
+			return translated
 		}
-		return errorCatalog[derr.CodeInternal].EN
 	}
-	if lang == LangEN {
-		if appErr.Code == derr.CodeValidation || appErr.Code == derr.CodeConflict || (appErr.Code == derr.CodeUnsupportedModelFormat && len(appErr.Params) == 0) {
-			return cmp.Or(appErr.Message, pair.EN)
-		}
-		return pair.EN
-	}
-	return pair.PT
+	return ""
 }
 
-func formatIllegalStateParam(params map[string]any, lang string) string {
-	from := paramString(params, "from")
-	to := paramString(params, "to")
+func formatWithCatalog(
+	appErr *derr.AppError,
+	lang string,
+	catalog map[derr.Code]MsgPair,
+	paramFormatter func(*derr.AppError, string) string,
+) string {
+	if paramFormatter != nil {
+		if specific := paramFormatter(appErr, lang); specific != "" {
+			return specific
+		}
+	}
+	pair, exists := catalog[appErr.Code]
+	if !exists {
+		return selectCatalogPair(catalog, derr.CodeInternal, lang)
+	}
+	if preservesDiagnosticMessage(appErr) {
+		if lang == LangEN {
+			return cmp.Or(strings.TrimSpace(appErr.Message), pair.EN)
+		}
+		if detail := strings.TrimSpace(appErr.Message); detail != "" {
+			return strings.TrimSuffix(pair.PT, ".") + ": " + detail
+		}
+	}
+	if lang == LangPTBR {
+		return pair.PT
+	}
+	return pair.EN
+}
+
+func preservesDiagnosticMessage(appErr *derr.AppError) bool {
+	return appErr.Code == derr.CodeValidation ||
+		appErr.Code == derr.CodeConflict ||
+		(appErr.Code == derr.CodeUnsupportedModelFormat && len(appErr.Params) == 0)
+}
+
+func selectCatalogPair(catalog map[derr.Code]MsgPair, code derr.Code, lang string) string {
+	pair, exists := catalog[code]
+	if !exists {
+		pair = errorCatalog[derr.CodeInternal]
+	}
+	if lang == LangPTBR {
+		return pair.PT
+	}
+	return pair.EN
+}
+
+func FormatIllegalStateParam(params map[string]any, lang string) string {
+	from := ParamString(params, "from")
+	to := ParamString(params, "to")
 	if from != "" && to != "" {
 		if lang == LangEN {
 			return fmt.Sprintf("State transition from %s to %s is not permitted.", from, to)
 		}
 		return fmt.Sprintf("A transição de estado de %s para %s não é permitida.", from, to)
 	}
-	st := cmp.Or(paramString(params, "status"), paramString(params, "state"))
+	st := cmp.Or(ParamString(params, "status"), ParamString(params, "state"), ParamString(params, "withdrawalStatus"))
 	if st != "" {
 		if lang == LangEN {
 			return fmt.Sprintf("Operation not permitted in current resource state (%s).", st)
@@ -140,13 +189,15 @@ func formatIllegalStateParam(params map[string]any, lang string) string {
 	return ""
 }
 
-func paramString(params map[string]any, key string) string {
+func ParamString(params map[string]any, key string) string {
 	s, _ := params[key].(string)
 	return strings.TrimSpace(s)
 }
 
 func WriteJSON(rw http.ResponseWriter, logger *slog.Logger, status int, payload any) {
 	rw.Header().Set("Content-Type", "application/json; charset=utf-8")
+	rw.Header().Set("X-Content-Type-Options", "nosniff")
+	rw.Header().Set("Cache-Control", "no-store")
 	rw.WriteHeader(status)
 	if err := json.NewEncoder(rw).Encode(payload); err != nil && logger != nil {
 		logger.Warn("http_json_encode_failed", "error", err.Error())
@@ -154,11 +205,19 @@ func WriteJSON(rw http.ResponseWriter, logger *slog.Logger, status int, payload 
 }
 
 func WriteError(rw http.ResponseWriter, req *http.Request, logger *slog.Logger, err error) {
-	WriteErrorWithExtra(rw, req, logger, err, nil)
+	WriteErrorWithCatalog(rw, req, logger, err, nil, errorCatalog, formatWorkerCatalogParam)
 }
 
-func WriteErrorWithExtra(rw http.ResponseWriter, req *http.Request, logger *slog.Logger, err error, extra map[string]any) {
-	status, code, msg := LocalizeError(err, ResolveLang(req))
+func WriteErrorWithCatalog(
+	rw http.ResponseWriter,
+	req *http.Request,
+	logger *slog.Logger,
+	err error,
+	extra map[string]any,
+	catalog map[derr.Code]MsgPair,
+	paramFormatter func(*derr.AppError, string) string,
+) {
+	status, code, msg := LocalizeWithCatalog(err, ResolveLang(req), catalog, paramFormatter)
 	if status >= 500 && logger != nil && err != nil {
 		logger.Error("http_server_error", "code", code, "status", status, "error", err.Error())
 	}

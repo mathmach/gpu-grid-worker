@@ -164,31 +164,42 @@ func (b *LlamaServerBuilder) appendMultimodalFeatureArgs(args []string) []string
 
 func (b *LlamaServerBuilder) buildTransportAndDeviceArgs() ([]string, error) {
 	if len(b.rpcEndpoints) > 0 {
-		if err := validateRPCEndpoints(b.rpcEndpoints); err != nil {
-			return nil, err
-		}
-		if len(b.rpcDevices) == 0 {
-			return nil, errors.New("missing RPC devices")
-		}
-		if len(b.tensorWeights) > 1 && len(b.tensorWeights) != len(b.rpcDevices) {
-			return nil, errors.New("tensor-split weight count must match RPC device count")
-		}
-		return []string{
-			"--rpc", strings.Join(b.rpcEndpoints, ","),
-			"--device", strings.Join(b.rpcDevices, ","),
-		}, nil
+		return b.buildRPCTransportArgs()
 	}
 	if b.mode == nodecore.PoolModeSolo || len(b.localDevices) > 0 {
-		devs := b.localDevices
-		if len(devs) == 0 {
-			devs = b.rpcDevices
-		}
-		if len(devs) > 0 {
-			return []string{"--device", strings.Join(devs, ",")}, nil
-		}
-		return nil, nil
+		return b.buildSoloDeviceArgs()
 	}
 	return nil, errors.New("missing RPC endpoints or devices")
+}
+
+func (b *LlamaServerBuilder) buildRPCTransportArgs() ([]string, error) {
+	if err := validateRPCEndpoints(b.rpcEndpoints); err != nil {
+		return nil, err
+	}
+	if len(b.rpcDevices) == 0 {
+		return nil, errors.New("missing RPC devices")
+	}
+	if len(b.tensorWeights) > 1 && len(b.tensorWeights) != len(b.rpcDevices) {
+		return nil, errors.New("tensor-split weight count must match RPC device count")
+	}
+	return []string{
+		"--rpc", strings.Join(b.rpcEndpoints, ","),
+		"--device", strings.Join(b.rpcDevices, ","),
+	}, nil
+}
+
+func (b *LlamaServerBuilder) buildSoloDeviceArgs() ([]string, error) {
+	devs := b.localDevices
+	if len(devs) == 0 {
+		devs = b.rpcDevices
+	}
+	if len(devs) == 0 {
+		return nil, nil
+	}
+	if len(b.tensorWeights) > 1 && len(b.tensorWeights) != len(devs) {
+		return nil, errors.New("tensor-split weight count must match local device count")
+	}
+	return []string{"--device", strings.Join(devs, ",")}, nil
 }
 
 func validateRPCEndpoints(endpoints []string) error {

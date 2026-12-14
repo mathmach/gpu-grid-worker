@@ -125,7 +125,7 @@ var labelsPT = GUILabels{
 	SimpleHostModeLbl:     "Modelos Hospedados:",
 	SimpleModeAutoBtn:     "Automático",
 	SimpleModeChooseBtn:   "Escolher Modelos",
-	SimpleAutoInfo:        "Automático: modelos ocultos · seleção e download sob demanda pela plataforma · auto-pausa ao usar o PC",
+	SimpleAutoInfo:        "Automático: a plataforma seleciona e baixa os modelos sob demanda, pausando automaticamente enquanto você usa o PC.",
 	SimpleChooseInfo:      "Marque os modelos que deseja hospedar (pré-download automático ao iniciar):",
 	SimpleStartBtn:        "▶ INICIAR COMPARTILHAMENTO",
 	SimpleStartingBtn:     "PREPARANDO E INICIANDO...",
@@ -197,7 +197,7 @@ var labelsEN = GUILabels{
 	SimpleHostModeLbl:     "Hosted Models:",
 	SimpleModeAutoBtn:     "Automatic",
 	SimpleModeChooseBtn:   "Choose Models",
-	SimpleAutoInfo:        "Automatic: models hidden · platform selects and pulls on demand · auto-pauses while using PC",
+	SimpleAutoInfo:        "Automatic: the platform selects and pulls models on demand, pausing automatically while you use your PC.",
 	SimpleChooseInfo:      "Select the models you want to host (automatically pre-downloaded on start):",
 	SimpleStartBtn:        "▶ START GPU SHARING",
 	SimpleStartingBtn:     "PREPARING & STARTING...",
@@ -249,8 +249,8 @@ var labelsEN = GUILabels{
 }
 
 func LabelsFor(lang string) GUILabels {
-	if lang == "en" {
-		return labelsEN
+	if lang == "pt-BR" {
+		return labelsPT
 	}
-	return labelsPT
+	return labelsEN
 }

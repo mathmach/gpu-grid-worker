@@ -8,6 +8,12 @@ import (
 )
 
 func TestDisplayCurrencyAndIdentityValidation(t *testing.T) {
+	assertDisplayCurrencyValidation(t)
+	assertMachineTrustAndDigestValidation(t)
+}
+
+func assertDisplayCurrencyValidation(t *testing.T) {
+	t.Helper()
 	brl, err := nodecore.ParseDisplayCurrency("brl")
 	if err != nil || brl != nodecore.CurrencyBRL || brl.String() != "BRL" || brl.IsZero() {
 		t.Fatalf("expected BRL display currency, got %q err=%v", brl, err)
@@ -19,7 +25,10 @@ func TestDisplayCurrencyAndIdentityValidation(t *testing.T) {
 	if _, badErr := nodecore.ParseDisplayCurrency("EUR"); badErr == nil {
 		t.Fatal("expected EUR display currency to fail validation")
 	}
+}
 
+func assertMachineTrustAndDigestValidation(t *testing.T) {
+	t.Helper()
 	computed := nodecore.ComputeMachineID("host-alpha", "vulkan-0")
 	mid, err := nodecore.ParseMachineID(computed.String())
 	if err != nil || mid != computed || len(nodecore.ShortMachineKey(mid.String())) != 12 {

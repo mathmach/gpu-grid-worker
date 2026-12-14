@@ -28,6 +28,7 @@ type activeStream struct {
 	writeCh      chan []byte
 	stopCh       chan struct{}
 	lastActiveNs atomic.Int64
+	abortOnce    atomic.Bool
 	connMu       sync.Mutex
 	conn         io.ReadWriteCloser
 	closed       bool
@@ -51,7 +52,7 @@ func (s *activeStream) touch() {
 }
 
 func (s *activeStream) isBusyAt(nowNs, cutoffNs int64) bool {
-	if cutoffNs <= 0 {
+	if s.target == protocol.TunnelTargetSoloHTTP || cutoffNs <= 0 {
 		return true
 	}
 	return (nowNs - s.lastActiveNs.Load()) <= cutoffNs
@@ -117,12 +118,15 @@ func closeStreamConnQuietly(c io.Closer) {
 	}
 }
 
+const maxConcurrentStreamOpens = 64
+
 type tunnelStreams struct {
 	eng           *Engine
 	localPort     int
 	sock          TunnelSocket
 	sendJSON      func(protocol.ControlMsg) error
 	nextWorkerSeq atomic.Uint32
+	openSem       chan struct{}
 	mu            sync.Mutex
 	streams       map[uint32]*activeStream
 	hasActive     bool
@@ -137,6 +141,7 @@ func newTunnelStreams(eng *Engine, localPort int, sock TunnelSocket, sendJSON fu
 		localPort: localPort,
 		sock:      sock,
 		sendJSON:  sendJSON,
+		openSem:   make(chan struct{}, maxConcurrentStreamOpens),
 		streams:   make(map[uint32]*activeStream),
 		drainedCh: closedCh,
 	}
@@ -215,6 +220,15 @@ func (ts *tunnelStreams) setLocalPort(port int) {
 	ts.mu.Unlock()
 }
 
+func (ts *tunnelStreams) clearLocalPort() {
+	if ts == nil {
+		return
+	}
+	ts.mu.Lock()
+	ts.localPort = 0
+	ts.mu.Unlock()
+}
+
 func (ts *tunnelStreams) getLocalPort() int {
 	if ts == nil {
 		return 0
@@ -224,40 +238,67 @@ func (ts *tunnelStreams) getLocalPort() int {
 	return ts.localPort
 }
 
-func (ts *tunnelStreams) openStream(ctx context.Context, sid uint32, rawTarget string) {
+func (ts *tunnelStreams) openStreamAsync(ctx context.Context, sid uint32, rawTarget string) {
 	tp, _ := trace.LookupTraceParent(ctx)
 	if sid == 0 || (sid&protocol.WorkerInitiatedStreamMask) != 0 {
-		ts.sendTunnelClose(sid, strings.TrimSpace(rawTarget), "invalid_stream_id", tp)
+		go ts.sendTunnelClose(sid, strings.TrimSpace(rawTarget), "invalid_stream_id", tp)
 		return
 	}
 	target, ok := parseInboundTunnelTarget(rawTarget)
 	if !ok {
-		ts.sendTunnelClose(sid, strings.TrimSpace(rawTarget), "unsupported_tunnel_target", tp)
+		go ts.sendTunnelClose(sid, strings.TrimSpace(rawTarget), "unsupported_tunnel_target", tp)
 		return
 	}
-	if target == protocol.TunnelTargetRPC && ts.eng != nil {
-		if err := ts.eng.ensureConnectedIdleRPC(ctx); err != nil {
-			ts.sendTunnelClose(sid, target, "rpc engine not ready", tp)
-			return
-		}
-	}
-	port, rejectReason := ts.resolveTargetPort(target)
-	if rejectReason != "" {
-		ts.sendTunnelClose(sid, target, rejectReason, tp)
-		return
-	}
-
 	st := newActiveStream(sid, target, tp)
 	displaced, admitted := ts.admitStream(sid, st)
 	if !admitted {
 		st.shutdown()
-		ts.sendTunnelClose(sid, target, "too_many_streams", tp)
+		go ts.sendTunnelClose(sid, target, "too_many_streams", tp)
 		return
 	}
 	if displaced != nil {
 		displaced.shutdown()
 	}
-	go ts.runStreamLifecycle(st, port)
+	ts.dispatchStreamOpen(ctx, st)
+}
+
+func (ts *tunnelStreams) dispatchStreamOpen(ctx context.Context, st *activeStream) {
+	if ts.openSem == nil {
+		go ts.prepareAndRunStream(ctx, st)
+		return
+	}
+	select {
+	case ts.openSem <- struct{}{}:
+		go func() {
+			defer func() { <-ts.openSem }()
+			ts.prepareAndRunStream(ctx, st)
+		}()
+	default:
+		removed := ts.detachIfMatching(st)
+		st.shutdown()
+		if removed {
+			go ts.sendTunnelClose(st.id, st.target, "too_many_streams", st.traceParent)
+		}
+	}
+}
+
+func (ts *tunnelStreams) prepareAndRunStream(ctx context.Context, st *activeStream) {
+	if ctx != nil && ctx.Err() != nil {
+		ts.abortStreamAndNotify(st, "session_closed")
+		return
+	}
+	if st.target == protocol.TunnelTargetRPC && ts.eng != nil {
+		if err := ts.eng.ensureConnectedIdleRPC(ctx); err != nil {
+			ts.abortStreamAndNotify(st, "rpc engine not ready")
+			return
+		}
+	}
+	port, rejectReason := ts.resolveTargetPort(st.target)
+	if rejectReason != "" {
+		ts.abortStreamAndNotify(st, rejectReason)
+		return
+	}
+	ts.runStreamLifecycle(st, port)
 }
 
 func (ts *tunnelStreams) admitStream(sid uint32, st *activeStream) (*activeStream, bool) {
@@ -276,24 +317,27 @@ func (ts *tunnelStreams) admitStream(sid uint32, st *activeStream) (*activeStrea
 }
 
 func (ts *tunnelStreams) resolveTargetPort(target string) (int, string) {
-	rpcPort := ts.getLocalPort()
 	if ts.eng == nil {
 		if target == protocol.TunnelTargetSoloHTTP {
 			return 0, "solo engine unavailable"
 		}
-		if rpcPort <= 0 {
-			return 0, "rpc port unavailable"
+		if rpcPort := ts.getLocalPort(); rpcPort > 0 {
+			return rpcPort, ""
 		}
-		return rpcPort, ""
+		return 0, "rpc port unavailable"
 	}
+	return ts.resolveEngineTargetPort(target)
+}
 
+func (ts *tunnelStreams) resolveEngineTargetPort(target string) (int, string) {
 	ts.eng.mu.Lock()
 	paused, _ := ts.eng.effectivePauseLocked()
-	draining := ts.eng.pauseDraining
-	soloPort := ts.eng.soloPort
-	if ts.eng.localPort > 0 {
-		rpcPort = ts.eng.localPort
-	}
+	draining := ts.eng.sched.pauseDraining
+	soloPort := ts.eng.sup.soloPort
+	soloOwnsGPU := ts.eng.sup.soloProc != nil && ts.eng.executionMode != protocol.ExecutionModeMesh
+	rpcPort := ts.eng.sup.localPort
+	rpcRequired := ts.eng.sup.rpc != nil
+	rpcAlive := ts.eng.sup.rpcProc != nil && isProcessAlive(ts.eng.sup.rpcProc)
 	ts.eng.mu.Unlock()
 
 	if paused || draining {
@@ -305,18 +349,18 @@ func (ts *tunnelStreams) resolveTargetPort(target string) (int, string) {
 		}
 		return soloPort, ""
 	}
-	if rpcPort <= 0 {
+	if soloOwnsGPU || rpcPort <= 0 || (rpcRequired && !rpcAlive) {
 		return 0, "rpc engine not ready"
 	}
 	return rpcPort, ""
 }
 
 func (ts *tunnelStreams) runStreamLifecycle(st *activeStream, port int) {
-	if ts.eng == nil || ts.eng.loopback == nil {
+	if ts.eng == nil || ts.eng.tunnelCoord.loopback == nil {
 		ts.abortStreamAndNotify(st, "loopback transport unavailable")
 		return
 	}
-	conn, err := ts.eng.loopback.DialStream(port, streamDialTimeout)
+	conn, err := ts.eng.tunnelCoord.loopback.DialStream(port, streamDialTimeout)
 	if err != nil {
 		ts.abortStreamAndNotify(st, err.Error())
 		return
@@ -343,7 +387,9 @@ func (ts *tunnelStreams) forwardInbound(raw []byte) {
 
 	st.touch()
 	if _, saturated := st.enqueueChunk(payload); saturated {
-		go ts.abortStreamAndNotify(st, "stream write queue saturated")
+		if st.abortOnce.CompareAndSwap(false, true) {
+			go ts.abortStreamAndNotify(st, "stream write queue saturated")
+		}
 	}
 }
 

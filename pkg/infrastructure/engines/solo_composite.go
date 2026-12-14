@@ -182,11 +182,11 @@ func (c *CompositeSoloSupervisor) dispatchSoloBackend(ctx context.Context, targe
 		}
 		return c.whisperRunner.SpawnSoloServer(ctx, spec)
 	case nodecore.BackendSafetensors:
-		return c.resolveSafetensorsFactory(spec.RuntimeDir).spawnWithReadiness(ctx, soloToPoolLaunchSpec(spec), llama.ReadinessTCP, spec.StartupTimeout, true)
+		return c.resolveSafetensorsFactory(spec.RuntimeDir).spawnWithReadiness(ctx, llama.ToPoolLaunchSpec(spec), llama.ReadinessTCP, spec.StartupTimeout, false)
 	case nodecore.BackendONNXRuntime:
-		return c.resolveONNXFactory(spec.RuntimeDir).spawnWithReadiness(ctx, soloToPoolLaunchSpec(spec), llama.ReadinessTCP, spec.StartupTimeout, true)
+		return c.resolveONNXFactory(spec.RuntimeDir).spawnWithReadiness(ctx, llama.ToPoolLaunchSpec(spec), llama.ReadinessTCP, spec.StartupTimeout, false)
 	case nodecore.BackendDiffusionSidecar:
-		return c.diffusionSidecar.spawnWithReadiness(ctx, soloToPoolLaunchSpec(spec), llama.ReadinessTCP, spec.StartupTimeout, true)
+		return c.diffusionSidecar.spawnWithReadiness(ctx, llama.ToPoolLaunchSpec(spec), llama.ReadinessTCP, spec.StartupTimeout, false)
 	default:
 		return nil, derr.New(derr.CodeUnsupportedModelFormat, 400, "unsupported worker SOLO engine backend: "+strings.TrimSpace(spec.TargetBackend), nil)
 	}
@@ -200,7 +200,10 @@ func (c *CompositeSoloSupervisor) resolveSafetensorsFactory(runtimeDir string) *
 	if bin == "" {
 		return c.safetensorsSidecar
 	}
-	cfg := c.safetensorsSidecar.cfg
+	var cfg SidecarConfig
+	if c.safetensorsSidecar != nil {
+		cfg = c.safetensorsSidecar.cfg
+	}
 	cfg.BinaryPath = bin
 	return NewSafetensorsSidecarFactory(cfg)
 }
@@ -213,7 +216,10 @@ func (c *CompositeSoloSupervisor) resolveONNXFactory(runtimeDir string) *ONNXGen
 	if bin == "" {
 		return c.onnxSidecar
 	}
-	cfg := c.onnxSidecar.cfg
+	var cfg SidecarConfig
+	if c.onnxSidecar != nil {
+		cfg = c.onnxSidecar.cfg
+	}
 	cfg.BinaryPath = bin
 	return NewONNXGenAIFactory(cfg)
 }
@@ -246,27 +252,6 @@ func (c *CompositeSoloSupervisor) findPackDir(coreRuntimeDir, packID, binaryName
 	return ""
 }
 
-func soloToPoolLaunchSpec(spec llama.SoloLaunchSpec) nodecore.PoolLaunchSpec {
-	devices, weights, totalVRAM := llama.ExtractSoloGPUConfig(spec.GPUs)
-	if spec.PoolVRAMMiB > totalVRAM {
-		totalVRAM = spec.PoolVRAMMiB
-	}
-	return nodecore.PoolLaunchSpec{
-		Mode:          nodecore.PoolModeSolo,
-		ModelPath:     spec.ModelPath,
-		MMProjPath:    spec.MMProjPath,
-		VocoderPath:   spec.VocoderPath,
-		Task:          nodecore.ModelTask(spec.Task),
-		Devices:       devices,
-		TotalGPUs:     max(len(devices), spec.TotalGPUs),
-		TensorWeights: weights,
-		ParallelSlots: max(1, spec.ParallelSlots),
-		ContextLength: spec.ContextLength,
-		TargetVRAMMiB: totalVRAM,
-		ListenPort:    spec.ListenPort,
-	}
-}
-
 func appendUniqueBackends(dst, additions []string) []string {
 	for _, b := range additions {
 		if !slices.Contains(dst, b) {
@@ -277,15 +262,9 @@ func appendUniqueBackends(dst, additions []string) []string {
 }
 
 func safetensorsDefaultBinaryName() string {
-	if runtime.GOOS == "windows" {
-		return "mistralrs-server.exe"
-	}
-	return "mistralrs-server"
+	return nodecore.ExecutableFileName(runtime.GOOS, "mistralrs-server")
 }
 
 func onnxDefaultBinaryName() string {
-	if runtime.GOOS == "windows" {
-		return "onnxruntime-genai-server.exe"
-	}
-	return "onnxruntime-genai-server"
+	return nodecore.ExecutableFileName(runtime.GOOS, "onnxruntime-genai-server")
 }

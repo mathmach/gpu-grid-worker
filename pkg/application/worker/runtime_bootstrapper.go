@@ -14,64 +14,44 @@ import (
 	"github.com/mathmach/gpu-grid-worker/pkg/protocol"
 )
 
-func rpcBinaryName() string {
-	if runtime.GOOS == "windows" {
-		return "ggml-rpc-server.exe"
-	}
-	return "ggml-rpc-server"
-}
-
-func (e *Engine) cleanupLegacyStagingDirs() {
-	if e.runtimeFS == nil || strings.TrimSpace(e.dataDir) == "" {
-		return
-	}
-	for _, rel := range []string{
-		"runtime-staging",
-		"runtime-" + runtime.GOOS + ".staging",
-		"runtime.zip",
-		"runtime.tar.gz",
-	} {
-		e.cleanupRuntimePath(filepath.Join(e.dataDir, rel))
-	}
-}
-
 func (e *Engine) ResolveExistingRuntimeDir() string {
-	if e.runtimeFS == nil {
+	if e.boot.runtimeFS == nil {
 		return ""
 	}
-	return e.runtimeFS.FindExistingRuntime(e.dataDir, rpcBinaryName())
+	return e.boot.runtimeFS.FindExistingRuntime(e.dataDir, nodecore.RPCServerBinaryName(runtime.GOOS))
 }
 
 func (e *Engine) probeBackendsForRuntime(runtimeDir string) []string {
+	rpcBin := nodecore.RPCServerBinaryName(runtime.GOOS)
 	raw := []string{string(nodecore.BackendLlamaRPC)}
-	if strings.TrimSpace(runtimeDir) != "" && e.runtimeFS != nil && e.runtimeFS.FindExistingRuntime(runtimeDir, rpcBinaryName()) == "" {
+	if strings.TrimSpace(runtimeDir) != "" && e.boot.runtimeFS != nil && e.boot.runtimeFS.FindExistingRuntime(runtimeDir, rpcBin) == "" {
 		raw = nil
 	}
-	if e.solo != nil {
-		raw = append(raw, e.solo.SupportedBackends(runtimeDir)...)
-	} else if strings.TrimSpace(runtimeDir) != "" && e.runtimeFS != nil {
-		if e.runtimeFS.FindExistingRuntime(runtimeDir, llamaServerBinaryName()) != "" {
+	if e.sup.solo != nil {
+		raw = append(raw, e.sup.solo.SupportedBackends(runtimeDir)...)
+	} else if strings.TrimSpace(runtimeDir) != "" && e.boot.runtimeFS != nil {
+		if e.boot.runtimeFS.FindExistingRuntime(runtimeDir, nodecore.LlamaServerBinaryName(runtime.GOOS)) != "" {
 			raw = append(raw, string(nodecore.BackendLlamaLocal))
 		}
-		if e.findExistingPackDir("diffusion", diffusionServerBinaryName()) != "" {
+		if e.findExistingPackDir("diffusion", nodecore.DiffusionServerBinaryName(runtime.GOOS)) != "" {
 			raw = append(raw, string(nodecore.BackendDiffusionLocal))
 		}
-		if e.findExistingPackDir("audio", whisperServerBinaryName()) != "" {
+		if e.findExistingPackDir("audio", nodecore.WhisperServerBinaryName(runtime.GOOS)) != "" {
 			raw = append(raw, string(nodecore.BackendWhisperLocal))
 		}
 	}
 	e.mu.Lock()
-	raw = append(raw, e.remotePackBackends...)
+	raw = append(raw, e.boot.remotePackBackends...)
 	e.mu.Unlock()
-	normalized := NormalizeBackendList(raw)
-	if len(normalized) == 0 {
+	normalized, err := NormalizeBackendList(raw)
+	if err != nil || len(normalized) == 0 {
 		return []string{string(nodecore.BackendLlamaRPC)}
 	}
 	return normalized
 }
 
 func (e *Engine) probeRemoteModularPacks(ctx context.Context, baseURL string) {
-	if e.gatewayClient == nil || strings.TrimSpace(baseURL) == "" {
+	if e.boot.gatewayClient == nil || strings.TrimSpace(baseURL) == "" {
 		return
 	}
 	var discovered []string
@@ -80,12 +60,17 @@ func (e *Engine) probeRemoteModularPacks(ctx context.Context, baseURL string) {
 		if !ok {
 			continue
 		}
-		if sha, err := e.gatewayClient.FetchRuntimeSHA256(ctx, baseURL, archiveName); err == nil && sha != "" {
+		if sha, err := e.boot.gatewayClient.FetchRuntimeSHA256(ctx, baseURL, archiveName); err == nil && sha != "" {
 			discovered = append(discovered, string(candidate))
 		}
 	}
+	normalized, normErr := NormalizeBackendList(discovered)
+	if normErr != nil {
+		e.logger.Warn("worker_remote_pack_backends_invalid", "error", normErr.Error())
+		return
+	}
 	e.mu.Lock()
-	e.remotePackBackends = NormalizeBackendList(discovered)
+	e.boot.remotePackBackends = normalized
 	curDir := e.runtimeDir
 	e.mu.Unlock()
 	if curDir == "" {
@@ -95,7 +80,7 @@ func (e *Engine) probeRemoteModularPacks(ctx context.Context, baseURL string) {
 }
 
 func (e *Engine) effectiveBackendsLocked() []string {
-	probed := e.probedBackends
+	probed := e.boot.probedBackends
 	if len(probed) == 0 {
 		probed = []string{string(nodecore.BackendLlamaRPC)}
 	}
@@ -104,7 +89,7 @@ func (e *Engine) effectiveBackendsLocked() []string {
 	}
 	allowed := make(map[string]bool, len(e.enabledBackends))
 	for _, b := range e.enabledBackends {
-		allowed[b] = true
+		allowed[string(b)] = true
 	}
 	filtered := make([]string, 0, len(probed))
 	for _, b := range probed {
@@ -119,15 +104,15 @@ func (e *Engine) refreshProbedBackends(runtimeDir string) {
 	probed := e.probeBackendsForRuntime(runtimeDir)
 	e.mu.Lock()
 	prev := e.effectiveBackendsLocked()
-	e.probedBackends = probed
+	e.boot.probedBackends = probed
 	next := e.effectiveBackendsLocked()
 	var sendFn func(protocol.ControlMsg) error
 	var modelMode string
 	var selectedModels []string
-	if !slices.Equal(prev, next) && e.activeSendJSON != nil {
-		sendFn = e.activeSendJSON
-		modelMode = e.modelMode
-		selectedModels = append([]string(nil), e.selectedModels...)
+	if !slices.Equal(prev, next) && e.tunnelCoord.activeSendJSON != nil {
+		sendFn = e.tunnelCoord.activeSendJSON
+		modelMode = string(e.modelMode)
+		selectedModels = nodecore.ModelIDStrings(e.selectedModels)
 	}
 	e.mu.Unlock()
 
@@ -144,10 +129,72 @@ func (e *Engine) refreshProbedBackends(runtimeDir string) {
 	}
 }
 
-func (e *Engine) EnsureRuntime(ctx context.Context, gatewayURL string) (string, error) {
-	e.runtimeMu.Lock()
-	defer e.runtimeMu.Unlock()
+type runtimeInflight struct {
+	done chan struct{}
+	dir  string
+	err  error
+}
 
+func (e *Engine) doRuntimeOp(ctx context.Context, key string, fn func() (string, error)) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	for {
+		e.boot.runtimeMu.Lock()
+		if e.boot.runtimeOps == nil {
+			e.boot.runtimeOps = make(map[string]*runtimeInflight)
+		}
+		if existing, ok := e.boot.runtimeOps[key]; ok {
+			e.boot.runtimeMu.Unlock()
+			select {
+			case <-existing.done:
+				return existing.dir, existing.err
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		call := &runtimeInflight{done: make(chan struct{})}
+		e.boot.runtimeOps[key] = call
+		e.boot.runtimeMu.Unlock()
+
+		dir, err := fn()
+		call.dir = dir
+		call.err = err
+
+		e.boot.runtimeMu.Lock()
+		if e.boot.runtimeOps[key] == call {
+			delete(e.boot.runtimeOps, key)
+		}
+		close(call.done)
+		e.boot.runtimeMu.Unlock()
+		return dir, err
+	}
+}
+
+func (e *Engine) cleanupLegacyStagingDirs() {
+	if e.boot.runtimeFS == nil || strings.TrimSpace(e.dataDir) == "" {
+		return
+	}
+	for _, rel := range []string{
+		"runtime-staging",
+		"runtime-" + runtime.GOOS + ".staging",
+		"runtime.zip",
+		"runtime.tar.gz",
+	} {
+		e.cleanupRuntimePath(filepath.Join(e.dataDir, rel))
+	}
+}
+
+func (e *Engine) EnsureRuntime(ctx context.Context, gatewayURL string) (string, error) {
+	return e.doRuntimeOp(ctx, "core", func() (string, error) {
+		return e.ensureRuntimeUncoalesced(ctx, gatewayURL)
+	})
+}
+
+func (e *Engine) ensureRuntimeUncoalesced(ctx context.Context, gatewayURL string) (string, error) {
 	if existing := e.ResolveExistingRuntimeDir(); existing != "" {
 		if baseURL, err := e.validateAndNormalizeGateway(gatewayURL); err == nil && strings.TrimSpace(baseURL) != "" {
 			e.probeRemoteModularPacks(ctx, baseURL)
@@ -155,7 +202,7 @@ func (e *Engine) EnsureRuntime(ctx context.Context, gatewayURL string) (string, 
 		e.refreshProbedBackends(existing)
 		return existing, nil
 	}
-	if e.gatewayClient == nil || e.archive == nil || e.runtimeFS == nil {
+	if e.boot.gatewayClient == nil || e.boot.archive == nil || e.boot.runtimeFS == nil {
 		return "", derr.New(derr.CodeUpstreamFailure, 503, "worker runtime bootstrapper ports are not configured", nil)
 	}
 
@@ -163,64 +210,63 @@ func (e *Engine) EnsureRuntime(ctx context.Context, gatewayURL string) (string, 
 	if err != nil {
 		return "", err
 	}
-	archiveName := runtimeArchiveName()
-	expectedSHA, err := e.gatewayClient.FetchRuntimeSHA256(ctx, baseURL, archiveName)
-	if err != nil {
-		return "", err
-	}
-
-	rawDownloadURL := baseURL + "/assets/" + archiveName
-	downloadURL, err := e.validateGatewayAssetDownloadURL(rawDownloadURL, baseURL)
-	if err != nil {
-		return "", err
-	}
-
-	stageParent := filepath.Join(e.dataDir, e.newStagingDirName())
-	defer e.cleanupRuntimePath(stageParent)
-	stagingRoot, err := e.runtimeFS.PrepareStagingDir(stageParent)
-	if err != nil {
-		return "", err
-	}
-	archivePath := filepath.Join(stageParent, archiveName)
-
-	e.addLog("Downloading Vulkan runtime (%s) from %s...", runtime.GOOS, downloadURL)
-	if _, err := e.archive.DownloadVerified(ctx, downloadURL, archivePath, expectedSHA); err != nil {
-		return "", fmt.Errorf("failed to download Vulkan runtime from %s: %w", baseURL, err)
-	}
-
-	dir, err := e.extractAndPromoteRuntime(archivePath, stagingRoot)
-	if err != nil {
-		return "", err
-	}
-	e.probeRemoteModularPacks(ctx, baseURL)
-	e.refreshProbedBackends(dir)
-	e.addLog("Vulkan runtime ready at %s", dir)
-	return dir, nil
-}
-
-func (e *Engine) cleanupRuntimePath(path string) {
-	if e.runtimeFS != nil {
-		if err := e.runtimeFS.RemovePath(path); err != nil {
-			e.logger.Debug("runtime_cleanup_failed", "path", path, "error", err.Error())
-		}
-	}
-}
-
-func (e *Engine) extractAndPromoteRuntime(archivePath, stagingRoot string) (string, error) {
-	e.addLog("Extracting verified Vulkan runtime into local cache...")
-	if err := e.archive.ExtractArchive(archivePath, stagingRoot); err != nil {
-		e.cleanupRuntimePath(stagingRoot)
-		return "", err
-	}
 	runtimeRoot := filepath.Join(e.dataDir, "runtime-"+runtime.GOOS)
-	if err := e.runtimeFS.ActivateStagedRuntime(stagingRoot, runtimeRoot, rpcBinaryName()); err != nil {
+	if err := e.stageDownloadAndActivateRuntime(ctx, baseURL, e.dataDir, runtimeRoot, runtimeArchiveName(), nodecore.RPCServerBinaryName(runtime.GOOS), "Vulkan runtime"); err != nil {
 		return "", err
 	}
 	resolved := e.ResolveExistingRuntimeDir()
 	if resolved == "" {
 		return "", derr.New(derr.CodeUpstreamFailure, 502, "ggml-rpc-server binary missing after runtime extraction", nil)
 	}
+	e.probeRemoteModularPacks(ctx, baseURL)
+	e.refreshProbedBackends(resolved)
+	e.addLog("Vulkan runtime ready at %s", resolved)
 	return resolved, nil
+}
+
+func (e *Engine) stageDownloadAndActivateRuntime(
+	ctx context.Context,
+	baseURL, stageBaseDir, targetDir, archiveName, binaryName, label string,
+) error {
+	expectedSHA, err := e.boot.gatewayClient.FetchRuntimeSHA256(ctx, baseURL, archiveName)
+	if err != nil {
+		return err
+	}
+	rawDownloadURL := baseURL + "/assets/" + archiveName
+	downloadURL, err := e.validateGatewayAssetDownloadURL(rawDownloadURL, baseURL)
+	if err != nil {
+		return err
+	}
+	stageName, err := e.newStagingDirName()
+	if err != nil {
+		return err
+	}
+	stageParent := filepath.Join(stageBaseDir, stageName)
+	defer e.cleanupRuntimePath(stageParent)
+	stagingRoot, err := e.boot.runtimeFS.PrepareStagingDir(stageParent)
+	if err != nil {
+		return err
+	}
+	archivePath := filepath.Join(stageParent, archiveName)
+
+	e.addLog("Downloading %s (%s) from %s...", label, runtime.GOOS, downloadURL)
+	if _, err := e.boot.archive.DownloadVerified(ctx, downloadURL, archivePath, expectedSHA); err != nil {
+		return fmt.Errorf("failed to download %s from %s: %w", label, baseURL, err)
+	}
+	e.addLog("Extracting verified %s into local cache...", label)
+	if err := e.boot.archive.ExtractArchive(archivePath, stagingRoot); err != nil {
+		e.cleanupRuntimePath(stagingRoot)
+		return err
+	}
+	return e.boot.runtimeFS.ActivateStagedRuntime(stagingRoot, targetDir, binaryName)
+}
+
+func (e *Engine) cleanupRuntimePath(path string) {
+	if e.boot.runtimeFS != nil {
+		if err := e.boot.runtimeFS.RemovePath(path); err != nil {
+			e.logger.Debug("runtime_cleanup_failed", "path", path, "error", err.Error())
+		}
+	}
 }
 
 func runtimeArchiveName() string {
@@ -271,9 +317,12 @@ func (e *Engine) ScanGPUs(ctx context.Context, gatewayURL string) error {
 		e.status = "STOPPED"
 	}
 	e.selectedIDs = e.resolveSelectedDevices(devices, e.selectedIDs)
+	cfg := e.buildPersistedConfigLocked()
 	e.mu.Unlock()
 
-	e.persistConfig()
+	if saveErr := e.saveConfigSync(cfg); saveErr != nil {
+		e.logger.Warn("worker_config_write_failed", "error", saveErr.Error())
+	}
 	e.addLog("Detected %d Vulkan GPU(s) ready for compute.", len(devices))
 	go e.prefetchCatalogAsync(gw)
 	return nil
@@ -298,7 +347,7 @@ func (e *Engine) updateGatewayForScan(gatewayURL string) (string, error) {
 	gw := strings.TrimSpace(gatewayURL)
 	if gw == "" {
 		e.mu.Lock()
-		resolved := e.gatewayURL
+		resolved := string(e.gatewayURL)
 		e.mu.Unlock()
 		return resolved, nil
 	}
@@ -307,9 +356,12 @@ func (e *Engine) updateGatewayForScan(gatewayURL string) (string, error) {
 		return "", err
 	}
 	e.mu.Lock()
-	e.gatewayURL = norm
+	e.gatewayURL = nodecore.GatewayURL(norm)
+	cfg := e.buildPersistedConfigLocked()
 	e.mu.Unlock()
-	e.persistConfig()
+	if saveErr := e.saveConfigSync(cfg); saveErr != nil {
+		e.logger.Warn("worker_config_write_failed", "error", saveErr.Error())
+	}
 	return norm, nil
 }
 
@@ -329,7 +381,7 @@ func (e *Engine) resolveSelectedDevices(devices []protocol.GpuInfo, current []st
 		}
 		return all
 	}
-	if matched := matchExistingDeviceIDs(devices, current); len(matched) > 0 {
+	if matched := e.resolveSelectedMatchedIDs(devices, current); len(matched) > 0 {
 		return matched
 	}
 	if dedicated := e.filterDedicatedDevices(devices); len(dedicated) > 0 {
@@ -339,6 +391,11 @@ func (e *Engine) resolveSelectedDevices(devices []protocol.GpuInfo, current []st
 		return []string{devices[0].DeviceID}
 	}
 	return nil
+}
+
+func (e *Engine) resolveSelectedMatchedIDs(devices []protocol.GpuInfo, current []string) []string {
+	_, ids := matchSelectedGPUs(devices, current)
+	return ids
 }
 
 func (e *Engine) filterDedicatedDevices(devices []protocol.GpuInfo) []string {
@@ -354,27 +411,14 @@ func (e *Engine) filterDedicatedDevices(devices []protocol.GpuInfo) []string {
 	return dedicated
 }
 
-func matchExistingDeviceIDs(devices []protocol.GpuInfo, current []string) []string {
-	var valid []string
-	for _, id := range current {
-		for _, d := range devices {
-			if strings.EqualFold(d.DeviceID, id) {
-				valid = append(valid, d.DeviceID)
-				break
-			}
-		}
-	}
-	return valid
-}
-
 func (e *Engine) RefreshCatalog(ctx context.Context, gatewayURL string) ([]protocol.CatalogModelView, error) {
-	if e.gatewayClient == nil {
+	if e.boot.gatewayClient == nil {
 		return nil, derr.New(derr.CodeUpstreamFailure, 503, "gateway client port is not configured", nil)
 	}
 	gw := strings.TrimSpace(gatewayURL)
 	if gw == "" {
 		e.mu.Lock()
-		gw = e.gatewayURL
+		gw = string(e.gatewayURL)
 		e.mu.Unlock()
 	} else {
 		norm, err := e.validateAndNormalizeGateway(gw)
@@ -384,7 +428,7 @@ func (e *Engine) RefreshCatalog(ctx context.Context, gatewayURL string) ([]proto
 		gw = norm
 	}
 
-	models, err := e.gatewayClient.FetchCatalogModels(ctx, gw)
+	models, err := e.boot.gatewayClient.FetchCatalogModels(ctx, gw)
 	if err != nil {
 		return nil, err
 	}
@@ -393,7 +437,7 @@ func (e *Engine) RefreshCatalog(ctx context.Context, gatewayURL string) ([]proto
 	}
 	e.probeRemoteModularPacks(ctx, gw)
 	e.mu.Lock()
-	e.gatewayURL = gw
+	e.gatewayURL = nodecore.GatewayURL(gw)
 	e.catalogModels = models
 	e.mu.Unlock()
 	e.notifyObservers()

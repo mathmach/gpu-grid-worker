@@ -14,7 +14,7 @@ func (e *Engine) pullVerifiedSoloBundle(ctx context.Context, ctrl protocol.Contr
 		path, digest, err := e.pullVerifiedSoloModel(ctx, ctrl)
 		return path, digest, nil, err
 	}
-	if e.modelCache == nil {
+	if e.sup.modelCache == nil {
 		return "", "", nil, derr.New(derr.CodeUpstreamFailure, 503, "model cache verifier is not configured", nil)
 	}
 
@@ -81,7 +81,7 @@ func (e *Engine) pullSingleBundleComponent(
 	if err != nil {
 		return "", "", err
 	}
-	return e.modelCache.EnsureModelCached(ctx, dataDir, cacheKey, comp.FileName, downloadURL, cleanSHA, nil)
+	return e.sup.modelCache.EnsureModelCached(ctx, dataDir, cacheKey, comp.FileName, downloadURL, cleanSHA, nil)
 }
 
 func selectPrimaryComponentPath(current, role, candidate string) string {

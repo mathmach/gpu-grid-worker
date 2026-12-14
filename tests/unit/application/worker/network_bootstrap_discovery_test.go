@@ -164,6 +164,13 @@ func TestDynamicNetworkBootstrapPinImmunityAndOfflineSilentFallback(t *testing.T
 	bootPort := newFakeNetworkBootstrapPort()
 	bootPort.setMirror(mirrorURL, mustSignUnitManifest(t, priv, 4, "https://official-prod.example.com", nil), nil)
 
+	assertCliPinnedGatewayImmune(t, mirrorURL, pubHex, bootPort)
+	assertDynamicPinAndUnpinDiscovery(t, priv, mirrorURL, pubHex, bootPort)
+	assertOfflineMirrorsDegradeSilently(t, mirrorURL, pubHex)
+}
+
+func assertCliPinnedGatewayImmune(t *testing.T, mirrorURL, pubHex string, bootPort *fakeNetworkBootstrapPort) {
+	t.Helper()
 	cliPinnedEng := worker.NewEngine(worker.Dependencies{
 		Boot: worker.BootConfig{
 			GatewayURL:          "https://selfhosted-cli.example.com",
@@ -183,8 +190,10 @@ func TestDynamicNetworkBootstrapPinImmunityAndOfflineSilentFallback(t *testing.T
 	if gw, changed := cliPinnedEng.RefreshNetworkBootstrap(context.Background()); changed || gw != "https://selfhosted-cli.example.com" || !cliPinnedEng.Snapshot().GatewayPinned {
 		t.Fatalf("expected --gateway CLI flag to remain pinned and immune to bootstrap, got gw=%q changed=%v pinned=%v", gw, changed, cliPinnedEng.Snapshot().GatewayPinned)
 	}
+}
 
-	cfgStore := &fakeConfigStore{}
+func assertDynamicPinAndUnpinDiscovery(t *testing.T, priv ed25519.PrivateKey, mirrorURL, pubHex string, bootPort *fakeNetworkBootstrapPort) {
+	t.Helper()
 	sock := newFakeTunnelSocket()
 	dynamicEng := worker.NewEngine(worker.Dependencies{
 		Boot: worker.BootConfig{
@@ -197,7 +206,7 @@ func TestDynamicNetworkBootstrapPinImmunityAndOfflineSilentFallback(t *testing.T
 		Hardware:    &fakeWorkerHardware{gpus: []protocol.GpuInfo{{DeviceID: "Vulkan0", Name: "RTX 4090", VramTotalMiB: 24576}}},
 		Tunnel:      &fakeTunnelDialer{sock: sock},
 		Bootstrap:   bootPort,
-		ConfigStore: cfgStore,
+		ConfigStore: &fakeConfigStore{},
 		RuntimeFS:   fakeRuntimeFS{},
 		Loopback:    fakeLoopback{},
 		Logger:      slog.New(slog.NewJSONHandler(io.Discard, nil)),
@@ -228,7 +237,10 @@ func TestDynamicNetworkBootstrapPinImmunityAndOfflineSilentFallback(t *testing.T
 	if snap := dynamicEng.Snapshot(); snap.GatewayPinned || snap.GatewayURL != "https://official-v5.example.com" || snap.BootstrapVersion != 5 {
 		t.Fatalf("expected unpinning gatewayPinned=false to resume dynamic discovery to v5, got %+v", snap)
 	}
+}
 
+func assertOfflineMirrorsDegradeSilently(t *testing.T, mirrorURL, pubHex string) {
+	t.Helper()
 	offlinePort := newFakeNetworkBootstrapPort()
 	offlineEng := worker.NewEngine(worker.Dependencies{
 		Boot: worker.BootConfig{

@@ -167,16 +167,16 @@ func SelectedGPUsVRAM(detected []protocol.GpuInfo, selectedIDs []string) int {
 	return total
 }
 
-func NormalizeBackendList(raw []string) []string {
+func NormalizeBackendList(raw []string) ([]string, error) {
 	if len(raw) == 0 {
-		return nil
+		return nil, nil
 	}
 	seen := make(map[string]bool, len(raw))
 	out := make([]string, 0, len(raw))
 	for _, item := range raw {
 		parsed, err := nodecore.ParseEngineBackend(item)
 		if err != nil {
-			continue
+			return nil, err
 		}
 		val := parsed.String()
 		if !seen[val] {
@@ -184,5 +184,5 @@ func NormalizeBackendList(raw []string) []string {
 			out = append(out, val)
 		}
 	}
-	return out
+	return out, nil
 }

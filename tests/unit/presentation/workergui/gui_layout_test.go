@@ -67,10 +67,11 @@ func TestLabelsCompletenessBilingual(t *testing.T) {
 
 func TestFormatWorkerStatusesAndPauseReasonsBilingual(t *testing.T) {
 	statuses := []string{
-		"STOPPED", "STARTING", "RECONNECTING", "PAUSED", "PAUSE_DRAINING",
-		"DRAINING", "PULLING_MODEL", "STARTING_SOLO", "SOLO_READY", "READY",
-		"STANDBY", "CONNECTED", "WAITING_PEERS", "WAITING_PLATFORM_RATE",
-		"REBALANCING", "INFERRING", "PROCESSING", "QUARANTINED", "ERROR",
+		"STOPPED", "STARTING", "RECONNECTING", "IDLE", "PAUSED", "PAUSE_DRAINING",
+		"DRAINING", "DOWNLOADING", "PRE_DOWNLOADING", "PULLING_MODEL", "STARTING_SOLO",
+		"SOLO_READY", "READY", "STANDBY", "CONNECTED", "WAITING_PEERS",
+		"WAITING_PLATFORM_RATE", "REBALANCING", "INFERRING", "PROCESSING",
+		"QUARANTINED", "HARDWARE_PROBE_ERROR", "ERROR",
 	}
 	for _, st := range statuses {
 		pt := workergui.FormatStatusLabel("pt-BR", st)
@@ -327,35 +328,49 @@ func TestSimpleModeGeometryAndUIModeNormalization(t *testing.T) {
 
 func TestFormatSimpleStatusHardwareAccountAndDebugSummaryBilingual(t *testing.T) {
 	for _, lang := range []string{"pt-BR", "en"} {
-		stopped := workergui.FormatSimpleStatus(lang, worker.StatusSnapshot{Running: false})
-		ready := workergui.FormatSimpleStatus(lang, worker.StatusSnapshot{Running: true, Status: "READY"})
-		infer := workergui.FormatSimpleStatus(lang, worker.StatusSnapshot{Running: true, Status: "INFERRING"})
-		pull := workergui.FormatSimpleStatus(lang, worker.StatusSnapshot{Running: true, Status: "PULLING_MODEL"})
-		autoPause := workergui.FormatSimpleStatus(lang, worker.StatusSnapshot{Running: true, Paused: true, PauseReason: "user_active"})
-		manPause := workergui.FormatSimpleStatus(lang, worker.StatusSnapshot{Running: true, Paused: true, PauseReason: "manual_pause"})
-		if stopped == "" || ready == "" || infer == "" || pull == "" || autoPause == "" || manPause == "" || autoPause == manPause {
-			t.Fatalf("unexpected empty or identical simple statuses for %s: stopped=%q ready=%q autoPause=%q manPause=%q",
-				lang, stopped, ready, autoPause, manPause)
-		}
+		assertSimpleSummariesForLocale(t, lang)
+	}
+	assertDebugTelemetryFormatting(t)
+	assertExternalConfigSigDetection(t)
+}
 
-		noHw := workergui.FormatSimpleHardwareSummary(lang, nil, nil)
-		gpus := []protocol.GpuInfo{
-			{DeviceID: "Vulkan0", Name: "Intel UHD", VramTotalMiB: 2048},
-			{DeviceID: "Vulkan1", Name: "RTX 4090", VramTotalMiB: 24576},
-		}
-		selHw := workergui.FormatSimpleHardwareSummary(lang, gpus, []string{"Vulkan1"})
-		if noHw == "" || !strings.Contains(selHw, "RTX 4090") || strings.Contains(selHw, "Intel UHD") {
-			t.Fatalf("unexpected hardware summary for %s: noHw=%q selHw=%q", lang, noHw, selHw)
-		}
-
-		withEmail := workergui.FormatAccountSummary(lang, "gamer@example.com", true)
-		tokOnly := workergui.FormatAccountSummary(lang, "", true)
-		unlinked := workergui.FormatAccountSummary(lang, "", false)
-		if !strings.Contains(withEmail, "gamer@example.com") || tokOnly == "" || unlinked == "" || tokOnly == unlinked {
-			t.Fatalf("unexpected account summaries for %s: email=%q tokOnly=%q unlinked=%q", lang, withEmail, tokOnly, unlinked)
+func assertSimpleSummariesForLocale(t *testing.T, lang string) {
+	t.Helper()
+	stopped := workergui.FormatSimpleStatus(lang, worker.StatusSnapshot{Running: false})
+	ready := workergui.FormatSimpleStatus(lang, worker.StatusSnapshot{Running: true, Status: "READY"})
+	infer := workergui.FormatSimpleStatus(lang, worker.StatusSnapshot{Running: true, Status: "INFERRING"})
+	pull := workergui.FormatSimpleStatus(lang, worker.StatusSnapshot{Running: true, Status: "PULLING_MODEL"})
+	autoPause := workergui.FormatSimpleStatus(lang, worker.StatusSnapshot{Running: true, Paused: true, PauseReason: "user_active"})
+	manPause := workergui.FormatSimpleStatus(lang, worker.StatusSnapshot{Running: true, Paused: true, PauseReason: "manual_pause"})
+	for _, label := range []string{stopped, ready, infer, pull, autoPause, manPause} {
+		if label == "" {
+			t.Fatalf("unexpected empty simple status for %s", lang)
 		}
 	}
+	if autoPause == manPause {
+		t.Fatalf("expected distinct auto-pause and manual-pause statuses for %s: %q", lang, autoPause)
+	}
 
+	noHw := workergui.FormatSimpleHardwareSummary(lang, nil, nil)
+	gpus := []protocol.GpuInfo{
+		{DeviceID: "Vulkan0", Name: "Intel UHD", VramTotalMiB: 2048},
+		{DeviceID: "Vulkan1", Name: "RTX 4090", VramTotalMiB: 24576},
+	}
+	selHw := workergui.FormatSimpleHardwareSummary(lang, gpus, []string{"Vulkan1"})
+	if noHw == "" || !strings.Contains(selHw, "RTX 4090") || strings.Contains(selHw, "Intel UHD") {
+		t.Fatalf("unexpected hardware summary for %s: noHw=%q selHw=%q", lang, noHw, selHw)
+	}
+
+	withEmail := workergui.FormatAccountSummary(lang, "gamer@example.com", true)
+	tokOnly := workergui.FormatAccountSummary(lang, "", true)
+	unlinked := workergui.FormatAccountSummary(lang, "", false)
+	if !strings.Contains(withEmail, "gamer@example.com") || tokOnly == "" || unlinked == "" || tokOnly == unlinked {
+		t.Fatalf("unexpected account summaries for %s: email=%q tokOnly=%q unlinked=%q", lang, withEmail, tokOnly, unlinked)
+	}
+}
+
+func assertDebugTelemetryFormatting(t *testing.T) {
+	t.Helper()
 	dbg := workergui.FormatDebugTelemetrySummary("en", worker.StatusSnapshot{
 		SessionState:    "IN_POOL",
 		ExecutionMode:   "SOLO",
@@ -363,8 +378,10 @@ func TestFormatSimpleStatusHardwareAccountAndDebugSummaryBilingual(t *testing.T)
 		BlocksProcessed: 7,
 		TokensProcessed: 2048,
 	})
-	if !strings.Contains(dbg, "IN_POOL") || !strings.Contains(dbg, "SOLO") || !strings.Contains(dbg, "14ms") || !strings.Contains(dbg, "2048") {
-		t.Fatalf("unexpected debug telemetry summary: %q", dbg)
+	for _, needle := range []string{"IN_POOL", "SOLO", "14ms", "2048"} {
+		if !strings.Contains(dbg, needle) {
+			t.Fatalf("expected %q in debug telemetry summary: %q", needle, dbg)
+		}
 	}
 	dbgPT := workergui.FormatDebugTelemetrySummary("pt-BR", worker.StatusSnapshot{
 		SessionState:    "IN_POOL",
@@ -376,7 +393,10 @@ func TestFormatSimpleStatusHardwareAccountAndDebugSummaryBilingual(t *testing.T)
 	if dbgPT == dbg || !strings.Contains(dbgPT, "Modo:") {
 		t.Fatalf("expected localized pt-BR debug summary, got %q", dbgPT)
 	}
+}
 
+func assertExternalConfigSigDetection(t *testing.T) {
+	t.Helper()
 	baseSnap := worker.StatusSnapshot{GatewayURL: "http://127.0.0.1:8000", WorkerToken: "wk_tok_1", Currency: "USD"}
 	rotSnap := worker.StatusSnapshot{GatewayURL: "http://127.0.0.1:8000", WorkerToken: "wk_tok_2", Currency: "USD"}
 	brlSnap := worker.StatusSnapshot{GatewayURL: "http://127.0.0.1:8000", WorkerToken: "wk_tok_2", Currency: "BRL"}
@@ -450,13 +470,19 @@ func TestResolveModelRowFitLabelPeerLedMeshAndInsufficientDiskBilingual(t *testi
 }
 
 func TestPreDownloadSimpleStatusAndTokenFormattingBilingual(t *testing.T) {
-	if pt := workergui.FormatStatusLabel("pt-BR", "PRE_DOWNLOADING"); pt == "" || strings.Contains(pt, "_") {
-		t.Fatalf("expected localized pt-BR PRE_DOWNLOADING status, got %q", pt)
-	}
-	if en := workergui.FormatStatusLabel("en", "PRE_DOWNLOADING"); en == "" || strings.Contains(en, "_") {
-		t.Fatalf("expected localized en PRE_DOWNLOADING status, got %q", en)
-	}
+	assertPreDownloadStatusLabels(t)
+	assertTokenAndComputeUnitFormatting(t)
+	assertPreDownloadAutoPauseAndErrorFormatting(t)
+}
 
+func assertPreDownloadStatusLabels(t *testing.T) {
+	t.Helper()
+	for _, lang := range []string{"pt-BR", "en"} {
+		lbl := workergui.FormatStatusLabel(lang, "PRE_DOWNLOADING")
+		if lbl == "" || strings.Contains(lbl, "_") {
+			t.Fatalf("expected localized %s PRE_DOWNLOADING status, got %q", lang, lbl)
+		}
+	}
 	snap := worker.StatusSnapshot{
 		Running:            true,
 		Status:             worker.StatusPreDownloading,
@@ -467,13 +493,18 @@ func TestPreDownloadSimpleStatusAndTokenFormattingBilingual(t *testing.T) {
 	}
 	stPT := workergui.FormatSimpleStatus("pt-BR", snap)
 	stEN := workergui.FormatSimpleStatus("en", snap)
-	if !strings.Contains(stPT, "1/2") || !strings.Contains(stPT, "64%") || !strings.Contains(stPT, "qwen2.5-7b-q4_k_m") {
-		t.Fatalf("unexpected pt-BR pre-download status: %q", stPT)
+	for _, needle := range []string{"1/2", "64%", "qwen2.5-7b-q4_k_m"} {
+		if !strings.Contains(stPT, needle) || !strings.Contains(stEN, needle) {
+			t.Fatalf("missing %q in pre-download statuses: pt=%q en=%q", needle, stPT, stEN)
+		}
 	}
-	if !strings.Contains(stEN, "1/2") || !strings.Contains(stEN, "64%") || stPT == stEN {
-		t.Fatalf("unexpected en pre-download status: %q", stEN)
+	if stPT == stEN {
+		t.Fatalf("expected distinct pt-BR and en pre-download status labels, got %q", stPT)
 	}
+}
 
+func assertTokenAndComputeUnitFormatting(t *testing.T) {
+	t.Helper()
 	if got := workergui.FormatTokenCount("pt-BR", 0); got != "0" {
 		t.Fatalf("expected 0, got %q", got)
 	}
@@ -505,7 +536,10 @@ func TestPreDownloadSimpleStatusAndTokenFormattingBilingual(t *testing.T) {
 	if !strings.Contains(dbgCU, "2000 CU") {
 		t.Fatalf("expected ComputeUnitsProcessed in debug summary, got %q", dbgCU)
 	}
+}
 
+func assertPreDownloadAutoPauseAndErrorFormatting(t *testing.T) {
+	t.Helper()
 	errPT := workergui.FormatWorkerError("pt-BR", "Model pre-download failed: disk full")
 	if !strings.Contains(errPT, "pré-download") {
 		t.Fatalf("expected localized pre-download error prefix, got %q", errPT)
@@ -518,10 +552,16 @@ func TestPreDownloadSimpleStatusAndTokenFormattingBilingual(t *testing.T) {
 		t.Fatal("expected BuildExternalConfigSig to detect BrowserAuthPending and Running transitions")
 	}
 
-	autoPausedPreDL := snap
-	autoPausedPreDL.Paused = true
-	autoPausedPreDL.ManualPaused = false
-	autoPausedPreDL.PauseReason = "user_active"
+	autoPausedPreDL := worker.StatusSnapshot{
+		Running:            true,
+		Status:             worker.StatusPreDownloading,
+		PreDownloadModelID: "qwen2.5-7b-q4_k_m",
+		PreDownloadIndex:   1,
+		PreDownloadTotal:   2,
+		PreDownloadPct:     64,
+		Paused:             true,
+		PauseReason:        "user_active",
+	}
 	if got := workergui.FormatSimpleStatus("pt-BR", autoPausedPreDL); !strings.Contains(got, "64%") {
 		t.Fatalf("expected auto-paused pre-download to show progress in Simple Mode, got %q", got)
 	}

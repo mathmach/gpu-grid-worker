@@ -27,9 +27,6 @@ type pendingBrowserAuth struct {
 }
 
 func (e *Engine) StartBrowserLogin(gatewayURLOverride string) (string, error) {
-	e.settingsMu.Lock()
-	defer e.settingsMu.Unlock()
-
 	normGW, pinGateway, machineID, workerName, port, err := e.prepareBrowserLoginContext(gatewayURLOverride)
 	if err != nil {
 		e.setLastError(err.Error())
@@ -48,20 +45,50 @@ func (e *Engine) StartBrowserLogin(gatewayURLOverride string) (string, error) {
 	expiresAt := time.Now().UTC().Add(browserAuthChallengeTTL)
 	pollCtx, cancelPoll := context.WithDeadline(context.Background(), expiresAt)
 
-	e.mu.Lock()
-	if e.running {
-		e.mu.Unlock()
+	lang, prevCancel, err := e.commitPendingBrowserAuth(normGW, pinGateway, stateHex, verifier, authURL, expiresAt, cancelPoll)
+	if err != nil {
 		cancelPoll()
-		return "", derr.New(derr.CodeIllegalState, 409, "stop the worker before changing the linked account", nil)
+		return "", err
+	}
+
+	cancelIfNonNil(prevCancel)
+	if e.auth.portal != nil {
+		go e.runBrowserAuthPollLoop(pollCtx, normGW, stateHex, verifier, lang)
+	}
+	e.notifyObservers()
+
+	if e.auth.browser != nil {
+		if launchErr := e.auth.browser.OpenExternalURL(authURL); launchErr != nil {
+			e.clearMatchingBrowserAuthOnError(stateHex, launchErr.Error())
+			return authURL, launchErr
+		}
+	}
+	return authURL, nil
+}
+
+func (e *Engine) commitPendingBrowserAuth(
+	normGW string,
+	pinGateway bool,
+	stateHex, verifier, authURL string,
+	expiresAt time.Time,
+	cancelPoll context.CancelFunc,
+) (string, context.CancelFunc, error) {
+	e.settingsMu.Lock()
+	defer e.settingsMu.Unlock()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.running {
+		return "", nil, derr.New(derr.CodeIllegalState, 409, "stop the worker before changing the linked account", nil)
 	}
 	prevCancel := e.clearPendingBrowserAuthLocked()
 	lang := e.language
 	if pinGateway {
 		e.gatewayPinned = true
 	}
-	e.gatewayURL = normGW
-	e.lastCompletedAuthState = ""
-	e.browserAuth = &pendingBrowserAuth{
+	e.gatewayURL = nodecore.GatewayURL(normGW)
+	e.auth.lastCompletedAuthState = ""
+	e.auth.browserAuth = &pendingBrowserAuth{
 		state:        stateHex,
 		codeVerifier: verifier,
 		gatewayURL:   normGW,
@@ -70,33 +97,14 @@ func (e *Engine) StartBrowserLogin(gatewayURLOverride string) (string, error) {
 		cancel:       cancelPoll,
 	}
 	e.lastError = ""
-	e.mu.Unlock()
-
-	cancelIfNonNil(prevCancel)
-	if e.portal != nil {
-		go e.runBrowserAuthPollLoop(pollCtx, normGW, stateHex, verifier, lang)
-	}
-	e.notifyObservers()
-
-	if e.browser != nil {
-		if launchErr := e.browser.OpenExternalURL(authURL); launchErr != nil {
-			e.mu.Lock()
-			abortCancel := e.clearPendingBrowserAuthLocked()
-			e.lastError = launchErr.Error()
-			e.mu.Unlock()
-			cancelIfNonNil(abortCancel)
-			e.notifyObservers()
-			return authURL, launchErr
-		}
-	}
-	return authURL, nil
+	return lang, prevCancel, nil
 }
 
 func (e *Engine) ReopenBrowserLogin() error {
 	e.mu.Lock()
 	var authURL string
-	if e.browserAuth != nil && time.Now().UTC().Before(e.browserAuth.expiresAt) {
-		authURL = e.browserAuth.authURL
+	if e.auth.browserAuth != nil && time.Now().UTC().Before(e.auth.browserAuth.expiresAt) {
+		authURL = e.auth.browserAuth.authURL
 	}
 	e.mu.Unlock()
 
@@ -104,10 +112,10 @@ func (e *Engine) ReopenBrowserLogin() error {
 		_, err := e.StartBrowserLogin("")
 		return err
 	}
-	if e.browser == nil {
+	if e.auth.browser == nil {
 		return derr.New(derr.CodeInternal, 500, "browser launcher is not configured", nil)
 	}
-	if err := e.browser.OpenExternalURL(authURL); err != nil {
+	if err := e.auth.browser.OpenExternalURL(authURL); err != nil {
 		e.setLastError(err.Error())
 		return err
 	}
@@ -116,7 +124,7 @@ func (e *Engine) ReopenBrowserLogin() error {
 
 func (e *Engine) CancelBrowserLogin() {
 	e.mu.Lock()
-	hadPending := e.browserAuth != nil
+	hadPending := e.auth.browserAuth != nil
 	cancel := e.clearPendingBrowserAuthLocked()
 	e.mu.Unlock()
 
@@ -127,39 +135,42 @@ func (e *Engine) CancelBrowserLogin() {
 }
 
 func (e *Engine) clearPendingBrowserAuthLocked() context.CancelFunc {
-	if e.browserAuth == nil {
+	if e.auth.browserAuth == nil {
 		return nil
 	}
-	cancel := e.browserAuth.cancel
-	e.browserAuth = nil
+	cancel := e.auth.browserAuth.cancel
+	e.auth.browserAuth = nil
 	return cancel
 }
 
 func (e *Engine) CompleteBrowserLogin(ctx context.Context, rawCode, rawState string) (StatusSnapshot, error) {
-	e.settingsMu.Lock()
-	defer e.settingsMu.Unlock()
-
-	if e.portal == nil {
+	if e.auth.portal == nil {
 		return StatusSnapshot{}, derr.New(derr.CodeUpstreamFailure, 503, "worker portal port is not configured", nil)
 	}
+	e.settingsMu.Lock()
 	if snap, ok := e.consumeCompletedBrowserAuthSnapshot(rawCode, rawState); ok {
+		e.settingsMu.Unlock()
 		return snap, nil
 	}
 	pending, lang, err := e.consumeMatchingBrowserAuth(rawCode, rawState)
+	e.settingsMu.Unlock()
 	if err != nil {
 		return StatusSnapshot{}, err
 	}
 	cancelIfNonNil(pending.cancel)
 
-	authRes, err := e.portal.ExchangeWorkerAuthCode(ctx, pending.gatewayURL, strings.TrimSpace(rawCode), pending.codeVerifier, lang)
+	authRes, err := e.auth.portal.ExchangeWorkerAuthCode(ctx, pending.gatewayURL, strings.TrimSpace(rawCode), pending.codeVerifier, lang)
 	if err != nil {
-		if snap, ok := e.consumeCompletedBrowserAuthSnapshot(rawCode, rawState); ok {
+		e.settingsMu.Lock()
+		snap, ok := e.consumeCompletedBrowserAuthSnapshot(rawCode, rawState)
+		e.settingsMu.Unlock()
+		if ok {
 			return snap, nil
 		}
 		e.setLastError(err.Error())
 		return StatusSnapshot{}, err
 	}
-	return e.finalizeBrowserLinkedAccount(pending.gatewayURL, authRes)
+	return e.finalizeBrowserLinkedAccount(pending.gatewayURL, authRes, "")
 }
 
 func (e *Engine) consumeCompletedBrowserAuthSnapshot(rawCode, rawState string) (StatusSnapshot, bool) {
@@ -169,12 +180,12 @@ func (e *Engine) consumeCompletedBrowserAuthSnapshot(rawCode, rawState string) (
 		return StatusSnapshot{}, false
 	}
 	e.mu.Lock()
-	matched := e.browserAuth == nil &&
-		e.lastCompletedAuthState != "" &&
-		nodecore.ConstantTimeTokenEqual(e.lastCompletedAuthState, cleanState) &&
-		strings.TrimSpace(e.workerToken) != ""
+	matched := e.auth.browserAuth == nil &&
+		e.auth.lastCompletedAuthState != "" &&
+		nodecore.ConstantTimeTokenEqual(e.auth.lastCompletedAuthState, cleanState) &&
+		!e.workerToken.IsZero()
 	if matched {
-		e.lastCompletedAuthState = ""
+		e.auth.lastCompletedAuthState = ""
 	}
 	e.mu.Unlock()
 	if !matched {
@@ -186,7 +197,7 @@ func (e *Engine) consumeCompletedBrowserAuthSnapshot(rawCode, rawState string) (
 func (e *Engine) OpenWithdrawPage() error {
 	e.RefreshNetworkBootstrap(context.Background())
 	e.mu.Lock()
-	gw := e.gatewayURL
+	gw := string(e.gatewayURL)
 	e.mu.Unlock()
 
 	normGW, err := e.validateAndNormalizeGateway(gw)
@@ -194,11 +205,11 @@ func (e *Engine) OpenWithdrawPage() error {
 		e.setLastError(err.Error())
 		return err
 	}
-	if e.browser == nil {
+	if e.auth.browser == nil {
 		return derr.New(derr.CodeInternal, 500, "browser launcher is not configured", nil)
 	}
 	target := normGW + "/?tab=wallet#withdraw"
-	if err := e.browser.OpenExternalURL(target); err != nil {
+	if err := e.auth.browser.OpenExternalURL(target); err != nil {
 		e.setLastError(err.Error())
 		return err
 	}
@@ -218,7 +229,7 @@ func (e *Engine) runBrowserAuthPollLoop(ctx context.Context, gwURL, state, verif
 
 func (e *Engine) pollSingleBrowserAuthAttempt(ctx context.Context, gwURL, state, verifier, lang string) bool {
 	t0 := time.Now()
-	authRes, ready, err := e.portal.PollWorkerAuthState(ctx, gwURL, state, verifier, lang)
+	authRes, ready, err := e.auth.portal.PollWorkerAuthState(ctx, gwURL, state, verifier, lang)
 	if err == nil && ready {
 		e.completePolledBrowserLogin(state, gwURL, authRes)
 		return false
@@ -256,7 +267,7 @@ func (e *Engine) shouldAbortBrowserPollOnError(state string, err error) bool {
 func (e *Engine) clearMatchingBrowserAuthOnError(state, errMsg string) {
 	e.mu.Lock()
 	var cancel context.CancelFunc
-	matched := e.browserAuth != nil && nodecore.ConstantTimeTokenEqual(e.browserAuth.state, state)
+	matched := e.auth.browserAuth != nil && nodecore.ConstantTimeTokenEqual(e.auth.browserAuth.state, state)
 	if matched {
 		cancel = e.clearPendingBrowserAuthLocked()
 		if errMsg != "" {
@@ -273,51 +284,60 @@ func (e *Engine) clearMatchingBrowserAuthOnError(state, errMsg string) {
 
 func (e *Engine) completePolledBrowserLogin(state, gwURL string, authRes nodecore.WorkerAccountAuth) {
 	e.settingsMu.Lock()
-	defer e.settingsMu.Unlock()
-
 	e.mu.Lock()
-	if e.running || e.browserAuth == nil || !nodecore.ConstantTimeTokenEqual(e.browserAuth.state, state) {
-		e.mu.Unlock()
+	matches := !e.running && e.auth.browserAuth != nil && nodecore.ConstantTimeTokenEqual(e.auth.browserAuth.state, state)
+	e.mu.Unlock()
+	e.settingsMu.Unlock()
+	if !matches {
 		return
 	}
-	e.lastCompletedAuthState = state
-	e.mu.Unlock()
 
-	if _, err := e.finalizeBrowserLinkedAccount(gwURL, authRes); err != nil {
+	if _, err := e.finalizeBrowserLinkedAccount(gwURL, authRes, state); err != nil {
 		e.setLastError(err.Error())
 	}
 }
 
-func (e *Engine) finalizeBrowserLinkedAccount(gwURL string, authRes nodecore.WorkerAccountAuth) (StatusSnapshot, error) {
+func (e *Engine) finalizeBrowserLinkedAccount(gwURL string, authRes nodecore.WorkerAccountAuth, completedState string) (StatusSnapshot, error) {
 	tok := strings.TrimSpace(authRes.WorkerToken)
 	if tok == "" {
 		return StatusSnapshot{}, derr.New(derr.CodeUpstreamFailure, 502, "gateway login did not return a worker token", nil)
 	}
 	resolvedEmail := strings.TrimSpace(authRes.AccountEmail)
 
+	e.settingsMu.Lock()
 	e.mu.Lock()
 	if e.running {
 		e.mu.Unlock()
+		e.settingsMu.Unlock()
 		return StatusSnapshot{}, derr.New(derr.CodeIllegalState, 409, "stop the worker before changing the linked account", nil)
 	}
-	if e.workerToken != tok {
+	if string(e.workerToken) != tok {
 		e.balance = 0
 		e.minObservedBalance = 0
 		e.lastWorkerStateSeq = 0
 		e.lastStateSeq = 0
 	}
-	e.gatewayURL = gwURL
-	e.workerToken = tok
+	e.gatewayURL = nodecore.GatewayURL(gwURL)
+	e.workerToken = nodecore.WorkerToken(tok)
 	e.accountEmail = resolvedEmail
+	if completedState != "" {
+		e.auth.lastCompletedAuthState = completedState
+	}
 	authCancel := e.clearPendingBrowserAuthLocked()
 	e.lastError = ""
+	e.cfgCommitGen++
+	cfg := e.buildPersistedConfigLocked()
+	snap := e.buildSnapshotLocked()
 	e.mu.Unlock()
+	e.settingsMu.Unlock()
 
 	cancelIfNonNil(authCancel)
-	e.persistConfig()
+	if saveErr := e.saveConfigSync(cfg); saveErr != nil {
+		e.logger.Warn("worker_config_write_failed", "error", saveErr.Error())
+	}
 	e.addLog("Account %s linked via browser login.", resolvedEmail)
 	go e.warmHardwareAndCatalogAfterLogin(gwURL)
-	return e.Snapshot(), nil
+	return snap, nil
 }
 
 func (e *Engine) prepareBrowserLoginContext(gatewayURLOverride string) (string, bool, string, string, int, error) {
@@ -332,8 +352,8 @@ func (e *Engine) prepareBrowserLoginContext(gatewayURLOverride string) (string, 
 		e.RefreshNetworkBootstrap(context.Background())
 	}
 	e.mu.Lock()
-	fallbackGW := e.gatewayURL
-	machineID := e.machineID
+	fallbackGW := string(e.gatewayURL)
+	machineID := string(e.machineID)
 	workerName := e.workerName
 	port := e.controlPort
 	e.mu.Unlock()
@@ -366,18 +386,18 @@ func (e *Engine) consumeMatchingBrowserAuth(rawCode, rawState string) (pendingBr
 	if e.running {
 		return pendingBrowserAuth{}, "", derr.New(derr.CodeIllegalState, 409, "stop the worker before changing the linked account", nil)
 	}
-	if e.browserAuth == nil || !now.Before(e.browserAuth.expiresAt) {
-		if e.browserAuth != nil {
-			cancelIfNonNil(e.browserAuth.cancel)
+	if e.auth.browserAuth == nil || !now.Before(e.auth.browserAuth.expiresAt) {
+		if e.auth.browserAuth != nil {
+			cancelIfNonNil(e.auth.browserAuth.cancel)
 		}
-		e.browserAuth = nil
+		e.auth.browserAuth = nil
 		return pendingBrowserAuth{}, "", derr.New(derr.CodeUnauthorized, 401, "browser login session expired or not started", nil)
 	}
-	if !nodecore.ConstantTimeTokenEqual(cleanState, e.browserAuth.state) {
+	if !nodecore.ConstantTimeTokenEqual(cleanState, e.auth.browserAuth.state) {
 		return pendingBrowserAuth{}, "", derr.New(derr.CodeForbidden, 403, "invalid OAuth state parameter", nil)
 	}
-	matched := *e.browserAuth
-	e.browserAuth = nil
+	matched := *e.auth.browserAuth
+	e.auth.browserAuth = nil
 	return matched, e.language, nil
 }
 

@@ -11,20 +11,20 @@ import (
 
 type mutableConfigState struct {
 	language           string
-	uiMode             string
-	gatewayURL         string
+	uiMode             nodecore.WorkerUIMode
+	gatewayURL         nodecore.GatewayURL
 	gatewayPinned      bool
-	workerToken        string
+	workerToken        nodecore.WorkerToken
 	accountEmail       string
 	workerName         string
 	selectedIDs        []string
-	scheduleMode       string
+	scheduleMode       nodecore.WorkerScheduleMode
 	scheduleConfigured bool
 	idleThresholdSec   int
 	manualPaused       bool
-	modelMode          string
-	selectedModels     []string
-	enabledBackends    []string
+	modelMode          nodecore.ModelSelectionMode
+	selectedModels     []nodecore.ModelID
+	enabledBackends    []nodecore.EngineBackend
 	enabledBackendsSet bool
 }
 
@@ -63,13 +63,13 @@ func (e *Engine) captureMutableConfigLocked() mutableConfigState {
 		accountEmail:       e.accountEmail,
 		workerName:         e.workerName,
 		selectedIDs:        append([]string(nil), e.selectedIDs...),
-		scheduleMode:       e.scheduleMode,
-		scheduleConfigured: e.scheduleConfigured,
-		idleThresholdSec:   e.idleThresholdSec,
-		manualPaused:       e.manualPaused,
+		scheduleMode:       e.sched.scheduleMode,
+		scheduleConfigured: e.sched.scheduleConfigured,
+		idleThresholdSec:   e.sched.idleThresholdSec,
+		manualPaused:       e.sched.manualPaused,
 		modelMode:          e.modelMode,
-		selectedModels:     append([]string(nil), e.selectedModels...),
-		enabledBackends:    append([]string(nil), e.enabledBackends...),
+		selectedModels:     append([]nodecore.ModelID(nil), e.selectedModels...),
+		enabledBackends:    append([]nodecore.EngineBackend(nil), e.enabledBackends...),
 		enabledBackendsSet: e.enabledBackendsSet,
 	}
 }
@@ -83,25 +83,58 @@ func (e *Engine) restoreMutableConfigLocked(st mutableConfigState) {
 	e.accountEmail = st.accountEmail
 	e.workerName = st.workerName
 	e.selectedIDs = append([]string(nil), st.selectedIDs...)
-	e.scheduleMode = st.scheduleMode
-	e.scheduleConfigured = st.scheduleConfigured
-	e.idleThresholdSec = st.idleThresholdSec
-	e.manualPaused = st.manualPaused
+	e.sched.scheduleMode = st.scheduleMode
+	e.sched.scheduleConfigured = st.scheduleConfigured
+	e.sched.idleThresholdSec = st.idleThresholdSec
+	e.sched.manualPaused = st.manualPaused
 	e.modelMode = st.modelMode
-	e.selectedModels = append([]string(nil), st.selectedModels...)
-	e.enabledBackends = append([]string(nil), st.enabledBackends...)
+	e.selectedModels = append([]nodecore.ModelID(nil), st.selectedModels...)
+	e.enabledBackends = append([]nodecore.EngineBackend(nil), st.enabledBackends...)
 	e.enabledBackendsSet = st.enabledBackendsSet
 }
 
-func (e *Engine) ApplySettings(settings UpdateSettings) error {
-	e.settingsMu.Lock()
-	defer e.settingsMu.Unlock()
+type configWriteReq struct {
+	cfg  PersistedConfig
+	done chan error
+}
 
+func (e *Engine) saveConfigSync(cfg PersistedConfig) error {
+	if e.configStore == nil {
+		return nil
+	}
+	req := configWriteReq{cfg: cfg, done: make(chan error, 1)}
+	e.cfgWriteMu.Lock()
+	e.cfgWriteQueue = append(e.cfgWriteQueue, req)
+	if !e.cfgWriterActive {
+		e.cfgWriterActive = true
+		go e.runConfigWriterLoop()
+	}
+	e.cfgWriteMu.Unlock()
+	return <-req.done
+}
+
+func (e *Engine) runConfigWriterLoop() {
+	for {
+		e.cfgWriteMu.Lock()
+		if len(e.cfgWriteQueue) == 0 {
+			e.cfgWriterActive = false
+			e.cfgWriteMu.Unlock()
+			return
+		}
+		req := e.cfgWriteQueue[0]
+		copy(e.cfgWriteQueue, e.cfgWriteQueue[1:])
+		e.cfgWriteQueue[len(e.cfgWriteQueue)-1] = configWriteReq{}
+		e.cfgWriteQueue = e.cfgWriteQueue[:len(e.cfgWriteQueue)-1]
+		e.cfgWriteMu.Unlock()
+
+		req.done <- e.configStore.SaveConfig(req.cfg)
+	}
+}
+
+func (e *Engine) ApplySettings(settings UpdateSettings) error {
 	schedMut := wantsScheduleMutation(settings)
 	var idleNow int
 	if schedMut {
-		e.pauseMu.Lock()
-		defer e.pauseMu.Unlock()
 		idleNow = e.sampleIdleSeconds()
 	}
 
@@ -110,11 +143,14 @@ func (e *Engine) ApplySettings(settings UpdateSettings) error {
 		return err
 	}
 
-	effects, err := e.commitSettingsTransaction(settings, normGW, schedMut)
+	prev, commitGen, effects, err := e.commitSettingsInMemory(settings, normGW, schedMut)
 	if err != nil {
 		return err
 	}
-
+	if saveErr := e.saveConfigSync(effects.persistedConfig); saveErr != nil {
+		e.rollbackSettingsCommit(prev, commitGen)
+		return derr.Wrap(derr.CodeInternal, 500, "failed to persist worker configuration", saveErr)
+	}
 	return e.dispatchPostCommitEffects(effects, idleNow)
 }
 
@@ -128,26 +164,31 @@ func (e *Engine) prevalidateGatewaySetting(s UpdateSettings) (string, error) {
 	return e.validateAndNormalizeGateway(s.GatewayURL)
 }
 
-func (e *Engine) commitSettingsTransaction(s UpdateSettings, normGW string, schedMut bool) (settingsCommitEffects, error) {
-	e.cfgWriteMu.Lock()
-	defer e.cfgWriteMu.Unlock()
+func (e *Engine) commitSettingsInMemory(
+	s UpdateSettings,
+	normGW string,
+	schedMut bool,
+) (mutableConfigState, uint64, settingsCommitEffects, error) {
+	e.settingsMu.Lock()
+	defer e.settingsMu.Unlock()
 
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.running && wantsRunningLockedMutation(s) {
-		e.mu.Unlock()
-		return settingsCommitEffects{}, derr.New(derr.CodeIllegalState, 409, "stop the worker before changing gateway URL, token, name, or GPU devices", nil)
+		return mutableConfigState{}, 0, settingsCommitEffects{}, derr.New(derr.CodeIllegalState, 409, "stop the worker before changing gateway URL, token, name, or GPU devices", nil)
 	}
 	prev := e.captureMutableConfigLocked()
 	prevPaused, _ := e.effectivePauseLocked()
-	wasDraining := e.pauseDraining
+	wasDraining := e.sched.pauseDraining
 
 	cand, backendsChanged, modelsChanged, err := buildValidatedConfigCandidate(prev, e.detectedGPUs, s, normGW)
 	if err != nil {
-		e.mu.Unlock()
-		return settingsCommitEffects{}, err
+		return mutableConfigState{}, 0, settingsCommitEffects{}, err
 	}
 
 	e.restoreMutableConfigLocked(cand)
+	e.cfgCommitGen++
+	commitGen := e.cfgCommitGen
 	effects := settingsCommitEffects{
 		backendsChanged: backendsChanged,
 		modelsChanged:   modelsChanged,
@@ -156,22 +197,23 @@ func (e *Engine) commitSettingsTransaction(s UpdateSettings, normGW string, sche
 		prevPaused:      prevPaused,
 		wasDraining:     wasDraining,
 		backends:        e.effectiveBackendsLocked(),
-		modelMode:       e.modelMode,
-		selectedModels:  append([]string(nil), e.selectedModels...),
-		sendFn:          e.activeSendJSON,
+		modelMode:       string(e.modelMode),
+		selectedModels:  nodecore.ModelIDStrings(e.selectedModels),
+		sendFn:          e.tunnelCoord.activeSendJSON,
 		persistedConfig: e.buildPersistedConfigLocked(),
 	}
-	e.mu.Unlock()
+	return prev, commitGen, effects, nil
+}
 
-	if e.configStore != nil {
-		if saveErr := e.configStore.SaveConfig(effects.persistedConfig); saveErr != nil {
-			e.mu.Lock()
-			e.restoreMutableConfigLocked(prev)
-			e.mu.Unlock()
-			return settingsCommitEffects{}, derr.Wrap(derr.CodeInternal, 500, "failed to persist worker configuration", saveErr)
-		}
+func (e *Engine) rollbackSettingsCommit(prev mutableConfigState, commitGen uint64) {
+	e.settingsMu.Lock()
+	e.mu.Lock()
+	if e.cfgCommitGen == commitGen {
+		e.restoreMutableConfigLocked(prev)
+		e.cfgCommitGen++
 	}
-	return effects, nil
+	e.mu.Unlock()
+	e.settingsMu.Unlock()
 }
 
 func (e *Engine) dispatchPostCommitEffects(fx settingsCommitEffects, idleNow int) error {
@@ -218,7 +260,7 @@ func (e *Engine) refreshEffectiveBackendsFromSupervisor() []string {
 	}
 	probed := e.probeBackendsForRuntime(curDir)
 	e.mu.Lock()
-	e.probedBackends = probed
+	e.boot.probedBackends = probed
 	effective := e.effectiveBackendsLocked()
 	e.mu.Unlock()
 	return effective
@@ -250,10 +292,10 @@ func buildValidatedConfigCandidate(
 
 func applyValidatedIdentityAndAppearance(cand *mutableConfigState, detected []protocol.GpuInfo, s UpdateSettings, normGW string) error {
 	if normGW != "" {
-		if normGW != cand.gatewayURL {
+		if nodecore.GatewayURL(normGW) != cand.gatewayURL {
 			cand.gatewayPinned = true
 		}
-		cand.gatewayURL = normGW
+		cand.gatewayURL = nodecore.GatewayURL(normGW)
 	}
 	if s.GatewayPinned != nil {
 		cand.gatewayPinned = *s.GatewayPinned
@@ -277,10 +319,10 @@ func applyValidatedTokenAndName(cand *mutableConfigState, s UpdateSettings) erro
 		if tok == "" {
 			return derr.New(derr.CodeValidation, 400, "workerToken cannot be empty", nil)
 		}
-		if tok != cand.workerToken {
+		if nodecore.WorkerToken(tok) != cand.workerToken {
 			cand.accountEmail = ""
 		}
-		cand.workerToken = tok
+		cand.workerToken = nodecore.WorkerToken(tok)
 	}
 	if s.WorkerNameSet || strings.TrimSpace(s.WorkerName) != "" {
 		name := strings.TrimSpace(s.WorkerName)
@@ -305,7 +347,7 @@ func applyValidatedLocaleAndUI(cand *mutableConfigState, s UpdateSettings) error
 		if err != nil {
 			return err
 		}
-		cand.uiMode = string(ui)
+		cand.uiMode = ui
 	}
 	return nil
 }
@@ -355,7 +397,7 @@ func applyValidatedScheduleCandidate(cand *mutableConfigState, s UpdateSettings)
 		if err != nil {
 			return err
 		}
-		cand.scheduleMode = string(sched)
+		cand.scheduleMode = sched
 		cand.scheduleConfigured = true
 	}
 	if s.IdleThresholdSet || s.IdleThresholdSec != 0 {
@@ -374,7 +416,7 @@ func applyValidatedModelsCandidate(cand *mutableConfigState, s UpdateSettings) (
 	if !s.ModelSelectionSet && !s.ModelModeSet && !s.SelectedModelsSet {
 		return false, nil
 	}
-	mode := cand.modelMode
+	mode := string(cand.modelMode)
 	if s.ModelModeSet {
 		if strings.TrimSpace(s.ModelMode) == "" {
 			return false, derr.New(derr.CodeValidation, 400, "modelMode cannot be empty", nil)
@@ -383,13 +425,13 @@ func applyValidatedModelsCandidate(cand *mutableConfigState, s UpdateSettings) (
 	} else if s.ModelSelectionSet {
 		mode = s.ModelMode
 	}
-	sel := resolveCandidateSelectedModels(cand.selectedModels, s)
+	sel := resolveCandidateSelectedModels(nodecore.ModelIDStrings(cand.selectedModels), s)
 	normMode, normSel, err := parseModelPreferencesPreservingSelection(mode, sel)
 	if err != nil {
 		return false, err
 	}
-	cand.modelMode = string(normMode)
-	cand.selectedModels = normSel
+	cand.modelMode = normMode
+	cand.selectedModels = nodecore.ParseModelIDList(normSel)
 	return true, nil
 }
 
@@ -411,25 +453,11 @@ func parseModelPreferencesPreservingSelection(rawMode string, rawModels []string
 	if err != nil {
 		return "", nil, err
 	}
-	cleaned := normalizeSelectedModelIDs(rawModels)
+	cleaned := nodecore.DeduplicateNormalizedModels(rawModels)
 	if role == nodecore.ModelModeMulti && len(cleaned) == 0 {
 		return "", nil, derr.New(derr.CodeValidation, 400, "multi serving role requires at least one selected model", nil)
 	}
 	return role, cleaned, nil
-}
-
-func normalizeSelectedModelIDs(rawModels []string) []string {
-	seen := make(map[string]bool, len(rawModels))
-	var cleaned []string
-	for _, item := range rawModels {
-		norm := nodecore.NormalizeModelID(item)
-		if norm == "" || seen[norm] {
-			continue
-		}
-		seen[norm] = true
-		cleaned = append(cleaned, norm)
-	}
-	return cleaned
 }
 
 func canonicalWireModelSelection(mode string, selected []string) (string, []string) {
@@ -443,17 +471,16 @@ func applyValidatedBackendsCandidate(cand *mutableConfigState, s UpdateSettings)
 	if !s.BackendsSet {
 		return false, nil
 	}
-	seen := make(map[string]bool, len(s.EnabledBackends))
-	validated := make([]string, 0, len(s.EnabledBackends))
+	seen := make(map[nodecore.EngineBackend]bool, len(s.EnabledBackends))
+	validated := make([]nodecore.EngineBackend, 0, len(s.EnabledBackends))
 	for _, raw := range s.EnabledBackends {
 		parsed, err := nodecore.ParseEngineBackend(raw)
 		if err != nil {
 			return false, err
 		}
-		val := parsed.String()
-		if !seen[val] {
-			seen[val] = true
-			validated = append(validated, val)
+		if !seen[parsed] {
+			seen[parsed] = true
+			validated = append(validated, parsed)
 		}
 	}
 	cand.enabledBackendsSet = true

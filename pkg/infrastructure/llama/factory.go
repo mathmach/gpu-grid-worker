@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mathmach/gpu-grid-worker/pkg/domain/derr"
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/nodecore"
 )
 
@@ -61,9 +62,9 @@ func (f *BackendFactory) IsReady() bool {
 func (f *BackendFactory) SpawnPool(ctx context.Context, spec nodecore.PoolLaunchSpec) (nodecore.RunningPoolProcess, error) {
 	binPath, ok := ResolveExecutableBinary(f.llamaServerPath)
 	if !ok {
-		binPath = f.llamaServerPath
+		return nil, derr.New(derr.CodeValidation, 400, "llama-server binary is not configured or missing", nil)
 	}
-	if _, _, err := buildLlamaLaunchArgs(spec); err != nil {
+	if _, _, err := BuildLlamaLaunchArgs(spec); err != nil {
 		return nil, err
 	}
 	ldExtra := strings.TrimSpace(spec.LDLibraryPath)
@@ -76,7 +77,7 @@ func (f *BackendFactory) SpawnPool(ctx context.Context, spec nodecore.PoolLaunch
 		BuildArgs: func(port int) ([]string, error) {
 			attemptSpec := spec
 			attemptSpec.ListenPort = port
-			args, _, bErr := buildLlamaLaunchArgs(attemptSpec)
+			args, _, bErr := BuildLlamaLaunchArgs(attemptSpec)
 			return args, bErr
 		},
 		LibraryPath:    ldExtra,
@@ -92,7 +93,7 @@ func (f *BackendFactory) SpawnPool(ctx context.Context, spec nodecore.PoolLaunch
 
 func effectiveBackendFromSpec(spec nodecore.PoolLaunchSpec) nodecore.EngineBackend {
 	if isSoloPoolLaunch(spec) {
-		return resolveSoloBackendLabel(spec.Backend)
+		return ResolveSoloBackendLabel(spec.Backend)
 	}
 	return nodecore.BackendLlamaRPC
 }
@@ -117,7 +118,7 @@ func ResolveExecutableBinary(raw string) (string, bool) {
 	return resolved, true
 }
 
-func buildLlamaLaunchArgs(spec nodecore.PoolLaunchSpec) ([]string, nodecore.EngineBackend, error) {
+func BuildLlamaLaunchArgs(spec nodecore.PoolLaunchSpec) ([]string, nodecore.EngineBackend, error) {
 	normTask, err := nodecore.ParseModelTask(string(spec.Task))
 	if err != nil {
 		return nil, "", err
@@ -138,7 +139,7 @@ func buildLlamaLaunchArgs(spec nodecore.PoolLaunchSpec) ([]string, nodecore.Engi
 	if isSoloPoolLaunch(spec) {
 		builder.WithMode(nodecore.PoolModeSolo).WithLocalDevices(spec.Devices)
 		args, err := builder.BuildArgs()
-		return args, resolveSoloBackendLabel(spec.Backend), err
+		return args, ResolveSoloBackendLabel(spec.Backend), err
 	}
 
 	devices := resolveMeshRPCDevices(spec.Devices, spec.TotalGPUs)
@@ -172,7 +173,7 @@ func isSoloPoolLaunch(spec nodecore.PoolLaunchSpec) bool {
 	return len(spec.RPCEndpoints) == 0 && len(spec.Devices) > 0
 }
 
-func resolveSoloBackendLabel(backend nodecore.EngineBackend) nodecore.EngineBackend {
+func ResolveSoloBackendLabel(backend nodecore.EngineBackend) nodecore.EngineBackend {
 	switch backend {
 	case nodecore.BackendAudioLocal, nodecore.BackendOmniLocal:
 		return backend

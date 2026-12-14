@@ -2,6 +2,7 @@ package workergui
 
 import (
 	"context"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -60,6 +61,7 @@ func RunDesktopGUI(ctx context.Context, eng *worker.Engine, focusCh <-chan struc
 
 func configureWindowAndStyles(lang string, uiMode UIMode) LayoutBand {
 	if err := ActivateTheme("azure dark"); err != nil {
+		slog.Default().Debug("workergui_theme_fallback", "theme", "clam", "error", err.Error())
 		StyleThemeUse("clam")
 	}
 	App.WmTitle(LabelsFor(lang).WindowTitle)
@@ -219,9 +221,13 @@ func (g *guiController) prefetchCatalogOnStartup(ctx context.Context) {
 	if gw == "" || len(snap.CatalogModels) > 0 {
 		return
 	}
-	if _, err := g.eng.RefreshCatalog(ctx, gw); err == nil {
-		g.postUI(g.syncUI, false)
+	if _, err := g.eng.RefreshCatalog(ctx, gw); err != nil {
+		if ctx == nil || ctx.Err() == nil {
+			slog.Default().Debug("workergui_startup_catalog_prefetch_failed", "error", err.Error())
+		}
+		return
 	}
+	g.postUI(g.syncUI, false)
 }
 
 func (g *guiController) runEventSyncLoop(ctx context.Context, uiDone <-chan struct{}) {

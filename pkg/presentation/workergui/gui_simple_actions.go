@@ -2,6 +2,7 @@ package workergui
 
 import (
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/mathmach/gpu-grid-worker/pkg/application/worker"
@@ -20,6 +21,7 @@ func (g *guiController) setModelSelectionMode(next string) {
 	}
 	g.modelMode = resolved
 	g.synced.modelsDirty = true
+	g.synced.modelEditGen++
 	g.refreshModeButtonStyles()
 	g.lastModelSig = ""
 	g.lastSimpleModelSig = ""
@@ -34,9 +36,13 @@ func (g *guiController) prefetchCatalogIfEmpty() {
 	if len(snap.CatalogModels) > 0 || strings.TrimSpace(snap.GatewayURL) == "" {
 		return
 	}
-	if _, err := g.eng.RefreshCatalog(g.appCtx, snap.GatewayURL); err == nil {
-		g.postUI(g.syncUI, false)
+	if _, err := g.eng.RefreshCatalog(g.appCtx, snap.GatewayURL); err != nil {
+		if g.appCtx == nil || g.appCtx.Err() == nil {
+			slog.Default().Debug("workergui_catalog_prefetch_failed", "error", err.Error())
+		}
+		return
 	}
+	g.postUI(g.syncUI, false)
 }
 
 func (g *guiController) handleSimpleBrowserLogin() {

@@ -21,12 +21,24 @@ type WorkerConfigFileStore struct {
 	mu      sync.Mutex
 	dataDir string
 	path    string
+	initErr error
 }
 
 func NewWorkerConfigStore(dataDir, cfgPath string) *WorkerConfigFileStore {
-	resolvedDir := resolveWorkerDataDir(dataDir)
+	store, err := NewWorkerConfigStoreChecked(dataDir, cfgPath)
+	if err != nil {
+		return &WorkerConfigFileStore{initErr: err}
+	}
+	return store
+}
+
+func NewWorkerConfigStoreChecked(dataDir, cfgPath string) (*WorkerConfigFileStore, error) {
+	resolvedDir, err := resolveWorkerDataDir(dataDir)
+	if err != nil {
+		return nil, err
+	}
 	if err := ensurePrivateDir(resolvedDir); err != nil {
-		resolvedDir = filepath.Clean(resolvedDir)
+		return nil, err
 	}
 	resolvedPath := strings.TrimSpace(cfgPath)
 	if resolvedPath == "" {
@@ -35,36 +47,44 @@ func NewWorkerConfigStore(dataDir, cfgPath string) *WorkerConfigFileStore {
 	return &WorkerConfigFileStore{
 		dataDir: resolvedDir,
 		path:    resolvedPath,
-	}
+	}, nil
 }
 
-func resolveWorkerDataDir(configured string) string {
+func resolveWorkerDataDir(configured string) (string, error) {
+	return resolveWorkerDataDirWithCacheFn(configured, safeUserCacheBaseDir)
+}
+
+func resolveWorkerDataDirWithCacheFn(configured string, cacheDirFn func() (string, error)) (string, error) {
 	if strings.TrimSpace(configured) != "" {
-		return filepath.Clean(strings.TrimSpace(configured))
+		return filepath.Clean(strings.TrimSpace(configured)), nil
 	}
-	return filepath.Join(safeUserCacheBaseDir(), "gpu-grid-worker")
+	if cacheDirFn == nil {
+		cacheDirFn = safeUserCacheBaseDir
+	}
+	base, err := cacheDirFn()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "gpu-grid-worker"), nil
 }
 
-func safeUserCacheBaseDir() string {
+func safeUserCacheBaseDir() (string, error) {
 	if dir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(dir) != "" {
-		return strings.TrimSpace(dir)
+		return strings.TrimSpace(dir), nil
 	}
 	if dir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(dir) != "" {
-		return strings.TrimSpace(dir)
+		return strings.TrimSpace(dir), nil
 	}
 	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		return filepath.Join(strings.TrimSpace(home), ".cache")
+		return filepath.Join(strings.TrimSpace(home), ".cache"), nil
 	}
-	if cwd, err := os.Getwd(); err == nil && strings.TrimSpace(cwd) != "" {
-		return filepath.Join(strings.TrimSpace(cwd), ".gpu-grid-cache")
-	}
-	return ".gpu-grid-cache"
+	return "", derr.New(derr.CodeValidation, 500, "unable to determine user cache directory for worker configuration", nil)
 }
 
 func ensurePrivateDir(dir string) error {
 	clean := filepath.Clean(strings.TrimSpace(dir))
 	if clean == "" || clean == "." {
-		return nil
+		return derr.New(derr.CodeValidation, 400, "worker configuration directory is required", nil)
 	}
 	if err := os.MkdirAll(clean, 0o700); err != nil {
 		return err
@@ -75,13 +95,6 @@ func ensurePrivateDir(dir string) error {
 		}
 	}
 	return nil
-}
-
-func (s *WorkerConfigFileStore) Path() string {
-	if s == nil {
-		return ""
-	}
-	return s.path
 }
 
 func (s *WorkerConfigFileStore) DataDir() string {
@@ -100,7 +113,13 @@ func (s *WorkerConfigFileStore) SaveConfig(cfg WorkerPersistedConfig) error {
 }
 
 func (s *WorkerConfigFileStore) Load() (WorkerPersistedConfig, bool, error) {
-	if s == nil || s.path == "" {
+	if s == nil {
+		return WorkerPersistedConfig{}, false, nil
+	}
+	if s.initErr != nil {
+		return WorkerPersistedConfig{}, false, s.initErr
+	}
+	if s.path == "" {
 		return WorkerPersistedConfig{}, false, nil
 	}
 	s.mu.Lock()
@@ -136,7 +155,13 @@ func decodeStrictWorkerConfig(raw []byte, dst *WorkerPersistedConfig) error {
 }
 
 func (s *WorkerConfigFileStore) Save(cfg WorkerPersistedConfig) error {
-	if s == nil || s.path == "" {
+	if s == nil {
+		return derr.New(derr.CodeValidation, 400, "worker config path is required", nil)
+	}
+	if s.initErr != nil {
+		return s.initErr
+	}
+	if s.path == "" {
 		return derr.New(derr.CodeValidation, 400, "worker config path is required", nil)
 	}
 

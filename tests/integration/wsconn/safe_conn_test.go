@@ -17,6 +17,7 @@ import (
 
 	"github.com/mathmach/gpu-grid-worker/pkg/protocol"
 	"github.com/mathmach/gpu-grid-worker/pkg/wsconn"
+	"github.com/mathmach/gpu-grid-worker/tests/integration/testkit"
 )
 
 type pipeAddr string
@@ -145,97 +146,119 @@ func openInMemoryWSPair(t *testing.T, wrapClient func(net.Conn) net.Conn) (*wsco
 		closeQuietly(resp.Body)
 	}
 	if err != nil {
+		closeQuietly(srv)
 		closeQuietly(ln)
 		t.Fatalf("in-memory websocket dial failed: %v", err)
 	}
-	serverRaw := <-serverCh
+	serverRaw := testkit.AwaitValue(t, serverCh, 2*time.Second, "in-memory websocket server upgrade")
 	clientSafe := wsconn.New(clientRaw)
 	serverSafe := wsconn.New(serverRaw)
 	cleanup := func() {
 		closeQuietly(clientSafe)
 		closeQuietly(serverSafe)
+		closeQuietly(srv)
 		closeQuietly(ln)
 	}
 	return clientSafe, serverSafe, cleanup
+}
+
+type wsRxResult struct {
+	textCount int
+	binCount  int
+	err       error
 }
 
 func TestSafeConnSendStreamChunkFramingAndConcurrentWrites(t *testing.T) {
 	client, server, cleanup := openInMemoryWSPair(t, nil)
 	defer cleanup()
 
-	go func() {
-		for {
-			if _, _, err := client.ReadFrame(); err != nil {
-				return
-			}
-		}
-	}()
+	go drainWSClientReads(client)
 
 	const workers = 6
 	const framesPerWorker = 8
 	total := workers*framesPerWorker + workers*2
 
-	type rxResult struct {
-		textCount int
-		binCount  int
-		err       error
-	}
-	rxDone := make(chan rxResult, 1)
-	go func() {
-		var res rxResult
-		for i := 0; i < total; i++ {
-			isBin, data, err := server.ReadFrame()
-			if err != nil {
-				res.err = err
-				break
-			}
-			if isBin {
-				id, payload, ok := protocol.DecodeStreamFrame(data)
-				if !ok || id == 0 || !bytes.Equal(payload, []byte("chunk-data")) {
-					res.err = errors.New("corrupted binary stream frame")
-					break
-				}
-				res.binCount++
-			} else {
-				var msg protocol.ControlMsg
-				if uErr := json.Unmarshal(data, &msg); uErr != nil || msg.Type != protocol.ControlState {
-					res.err = errors.New("corrupted JSON text frame")
-					break
-				}
-				res.textCount++
-			}
-		}
-		rxDone <- res
-	}()
+	rxDone := make(chan wsRxResult, 1)
+	go collectServerWSFrames(server, total, rxDone)
 
+	sendConcurrentWorkerFrames(t, client, workers, framesPerWorker)
+
+	got := testkit.AwaitValue(t, rxDone, 5*time.Second, "concurrent framing receive")
+	if got.err != nil || got.binCount != workers*framesPerWorker || got.textCount != workers*2 {
+		t.Fatalf("unexpected concurrent framing result: %+v", got)
+	}
+}
+
+func drainWSClientReads(client *wsconn.Conn) {
+	for {
+		if _, _, err := client.ReadFrame(); err != nil {
+			return
+		}
+	}
+}
+
+func collectServerWSFrames(server *wsconn.Conn, total int, rxDone chan<- wsRxResult) {
+	var res wsRxResult
+	for range total {
+		isBin, data, err := server.ReadFrame()
+		if err != nil {
+			res.err = err
+			break
+		}
+		if err := validateReceivedWSFrame(isBin, data, &res); err != nil {
+			res.err = err
+			break
+		}
+	}
+	rxDone <- res
+}
+
+func validateReceivedWSFrame(isBin bool, data []byte, res *wsRxResult) error {
+	if isBin {
+		id, payload, ok := protocol.DecodeStreamFrame(data)
+		if !ok || id == 0 || !bytes.Equal(payload, []byte("chunk-data")) {
+			return errors.New("corrupted binary stream frame")
+		}
+		res.binCount++
+		return nil
+	}
+	var msg protocol.ControlMsg
+	if uErr := json.Unmarshal(data, &msg); uErr != nil || msg.Type != protocol.ControlState {
+		return errors.New("corrupted JSON text frame")
+	}
+	res.textCount++
+	return nil
+}
+
+func sendConcurrentWorkerFrames(t *testing.T, client *wsconn.Conn, workers, framesPerWorker int) {
+	t.Helper()
 	var wg sync.WaitGroup
 	for w := 1; w <= workers; w++ {
 		wg.Add(1)
 		streamID := uint32(w)
 		go func() {
 			defer wg.Done()
-			if err := client.SendPing([]byte("p"), time.Second); err != nil {
-				t.Errorf("SendPing error: %v", err)
-			}
-			if err := client.SendJSON(protocol.ControlMsg{Type: protocol.ControlState, PoolID: "p1"}, time.Second); err != nil {
-				t.Errorf("SendJSON error: %v", err)
-			}
-			if err := client.SendText([]byte(`{"type":"state","poolId":"p1"}`), time.Second); err != nil {
-				t.Errorf("SendText error: %v", err)
-			}
-			for j := 0; j < framesPerWorker; j++ {
-				if err := client.SendStreamChunk(streamID, []byte("chunk-data"), time.Second); err != nil {
-					t.Errorf("SendStreamChunk error: %v", err)
-					return
-				}
-			}
+			sendSingleWorkerBurst(t, client, streamID, framesPerWorker)
 		}()
 	}
 	wg.Wait()
+}
 
-	got := <-rxDone
-	if got.err != nil || got.binCount != workers*framesPerWorker || got.textCount != workers*2 {
-		t.Fatalf("unexpected concurrent framing result: %+v", got)
+func sendSingleWorkerBurst(t *testing.T, client *wsconn.Conn, streamID uint32, framesPerWorker int) {
+	if err := client.SendPing([]byte("p"), time.Second); err != nil {
+		t.Errorf("SendPing error: %v", err)
+	}
+	if err := client.SendJSON(protocol.ControlMsg{Type: protocol.ControlState, PoolID: "p1"}, time.Second); err != nil {
+		t.Errorf("SendJSON error: %v", err)
+	}
+	if err := client.SendText([]byte(`{"type":"state","poolId":"p1"}`), time.Second); err != nil {
+		t.Errorf("SendText error: %v", err)
+	}
+	for range framesPerWorker {
+		if err := client.SendStreamChunk(streamID, []byte("chunk-data"), time.Second); err != nil {
+			t.Errorf("SendStreamChunk error: %v", err)
+			return
+		}
 	}
 }
 
@@ -251,13 +274,7 @@ func TestSafeConnClosedLatchSkipsJSONMarshalAndPreLockDeadlineEnforced(t *testin
 	})
 	defer cleanup()
 
-	go func() {
-		for {
-			if _, _, err := server.ReadFrame(); err != nil {
-				return
-			}
-		}
-	}()
+	go drainWSClientReads(server)
 
 	blocker.blockWrites.Store(true)
 	firstDone := make(chan error, 1)
@@ -265,9 +282,9 @@ func TestSafeConnClosedLatchSkipsJSONMarshalAndPreLockDeadlineEnforced(t *testin
 		firstDone <- client.SendBinary(bytes.Repeat([]byte{'x'}, 8192), 30*time.Millisecond)
 	}()
 
-	<-blocker.enteredWrite
+	testkit.AwaitSignal(t, blocker.enteredWrite, 2*time.Second, "blocked writer entry")
 	contendedErr := client.SendJSON(protocol.ControlMsg{Type: protocol.ControlState}, 5*time.Millisecond)
-	firstErr := <-firstDone
+	firstErr := testkit.AwaitValue(t, firstDone, 2*time.Second, "blocked SendBinary result")
 	if firstErr == nil {
 		t.Fatal("expected blocked SendBinary to fail on write deadline")
 	}

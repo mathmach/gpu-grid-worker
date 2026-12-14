@@ -139,6 +139,10 @@ func loadSigningPrivateKey(keyPath string) (ed25519.PrivateKey, error) {
 	if err := dec.Decode(&doc); err != nil {
 		return nil, fmt.Errorf("parse key file JSON: %w", err)
 	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, errors.New("unexpected trailing JSON data in key file")
+	}
 	privHex := strings.ToLower(strings.TrimSpace(doc.PrivateKey))
 	if len(privHex) != ed25519.PrivateKeySize*2 {
 		return nil, errors.New("key file privateKey must be 128 hex characters")
@@ -171,10 +175,8 @@ func runVerify(cfg cliFlags, stdout io.Writer) error {
 		return fmt.Errorf("read manifest: %w", err)
 	}
 	doc, err := nodecore.VerifyNetworkBootstrapManifest(raw, nodecore.VerifyBootstrapOptions{
-		TrustedPublicKeys: splitCSVTrimmed(cfg.pubKeys),
-		MinVersion:        cfg.minVersion,
-		Now:               time.Now().UTC(),
-		AllowLocalTargets: cfg.allowLocal,
+		TrustedPublicKeys: splitCSVTrimmed(cfg.pubKeys), MinVersion: cfg.minVersion,
+		Now: time.Now().UTC(), AllowLocalTargets: cfg.allowLocal,
 	})
 	if err != nil {
 		return err
@@ -184,12 +186,8 @@ func runVerify(cfg cliFlags, stdout io.Writer) error {
 }
 
 func splitCSVTrimmed(raw string) []string {
-	if strings.TrimSpace(raw) == "" {
-		return nil
-	}
-	parts := strings.Split(raw, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
+	var out []string
+	for _, p := range strings.Split(raw, ",") {
 		if clean := strings.TrimSpace(p); clean != "" {
 			out = append(out, clean)
 		}

@@ -40,6 +40,20 @@ func TestCanonicalWorkerErrorCodesAreDistinctAndNonEmpty(t *testing.T) {
 }
 
 func TestAppErrorConstructionUnwrapIsAsAndStatusClassification(t *testing.T) {
+	assertNilAppErrorBehavior(t)
+	params := map[string]any{"expectedDigest": "abc"}
+	digestErr := derr.New(derr.CodeDigestMismatch, 422, "cas digest mismatch", params)
+	if digestErr.Code != derr.CodeDigestMismatch || digestErr.HTTPStatus != 422 || digestErr.Error() != "cas digest mismatch" || digestErr.Params["expectedDigest"] != "abc" {
+		t.Fatalf("unexpected New AppError fields: %+v", digestErr)
+	}
+	if derr.StatusOf(digestErr) != 422 {
+		t.Fatalf("expected StatusOf 422, got %d", derr.StatusOf(digestErr))
+	}
+	assertWrappedAppErrorChain(t)
+}
+
+func assertNilAppErrorBehavior(t *testing.T) {
+	t.Helper()
 	var nilAppErr *derr.AppError
 	if nilAppErr.Error() != "" || nilAppErr.Unwrap() != nil {
 		t.Fatalf("expected nil *AppError to return empty message and nil cause, got msg=%q cause=%v", nilAppErr.Error(), nilAppErr.Unwrap())
@@ -51,16 +65,10 @@ func TestAppErrorConstructionUnwrapIsAsAndStatusClassification(t *testing.T) {
 	if _, ok := derr.AsAppError(typedNilErr); ok {
 		t.Fatal("expected AsAppError on typed nil *AppError to return false")
 	}
+}
 
-	params := map[string]any{"expectedDigest": "abc"}
-	digestErr := derr.New(derr.CodeDigestMismatch, 422, "cas digest mismatch", params)
-	if digestErr.Code != derr.CodeDigestMismatch || digestErr.HTTPStatus != 422 || digestErr.Error() != "cas digest mismatch" || digestErr.Params["expectedDigest"] != "abc" {
-		t.Fatalf("unexpected New AppError fields: %+v", digestErr)
-	}
-	if derr.StatusOf(digestErr) != 422 {
-		t.Fatalf("expected StatusOf 422, got %d", derr.StatusOf(digestErr))
-	}
-
+func assertWrappedAppErrorChain(t *testing.T) {
+	t.Helper()
 	rootCause := stderrors.New("connection reset by peer")
 	wrapped := derr.Wrap(derr.CodeCircuitOpen, 503, "", rootCause)
 	if wrapped.Error() != "connection reset by peer" {

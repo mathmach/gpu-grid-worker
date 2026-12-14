@@ -51,47 +51,47 @@ func (e *Engine) applyPersistedFields(cfg PersistedConfig) {
 
 func (e *Engine) applyPersistedBootstrapState(cfg PersistedConfig) {
 	e.gatewayPinned = cfg.GatewayPinned
-	e.bootstrapVersion = cfg.BootstrapVersion
+	e.boot.bootstrapVersion = cfg.BootstrapVersion
 	if len(cfg.BootstrapURLs) > 0 {
 		normURLs, err := nodecore.NormalizeBootstrapDiscoveryURLList(cfg.BootstrapURLs, e.allowInsecureWS)
 		if err != nil {
 			e.recordConfigFieldWarning("bootstrapUrls", err)
 			return
 		}
-		e.discoveredBootstrapURLs = normURLs
+		e.boot.discoveredBootstrapURLs = normURLs
 	}
 }
 
 func (e *Engine) applyPersistedUIAndAccount(cfg PersistedConfig) {
-	if strings.TrimSpace(cfg.AccountEmail) != "" && strings.TrimSpace(e.workerToken) != "" {
+	if strings.TrimSpace(cfg.AccountEmail) != "" && !e.workerToken.IsZero() {
 		e.accountEmail = strings.TrimSpace(cfg.AccountEmail)
 	}
-	if strings.TrimSpace(cfg.UIMode) != "" {
-		ui, err := nodecore.ParseWorkerUIMode(cfg.UIMode)
+	if strings.TrimSpace(string(cfg.UIMode)) != "" {
+		ui, err := nodecore.ParseWorkerUIMode(string(cfg.UIMode))
 		if err != nil {
 			e.recordConfigFieldWarning("uiMode", err)
 			return
 		}
-		e.uiMode = string(ui)
+		e.uiMode = ui
 	}
 }
 
 func (e *Engine) applyPersistedEndpointAndIdentity(cfg PersistedConfig) {
-	if strings.TrimSpace(cfg.GatewayURL) != "" {
-		if normGW, err := e.validateAndNormalizeGateway(cfg.GatewayURL); err != nil {
+	if !cfg.GatewayURL.IsZero() {
+		if normGW, err := e.validateAndNormalizeGateway(string(cfg.GatewayURL)); err != nil {
 			e.recordConfigFieldWarning("gatewayUrl", err)
 		} else {
-			e.gatewayURL = normGW
+			e.gatewayURL = nodecore.GatewayURL(normGW)
 		}
 	}
-	if strings.TrimSpace(cfg.WorkerToken) != "" {
-		e.workerToken = strings.TrimSpace(cfg.WorkerToken)
+	if !cfg.WorkerToken.IsZero() {
+		e.workerToken = nodecore.WorkerToken(strings.TrimSpace(string(cfg.WorkerToken)))
 	}
 	if strings.TrimSpace(cfg.WorkerName) != "" {
 		e.workerName = strings.TrimSpace(cfg.WorkerName)
 	}
-	if strings.TrimSpace(cfg.Currency) != "" {
-		if parsed, err := nodecore.ParseDisplayCurrency(cfg.Currency); err != nil {
+	if strings.TrimSpace(string(cfg.Currency)) != "" {
+		if parsed, err := nodecore.ParseDisplayCurrency(string(cfg.Currency)); err != nil {
 			e.recordConfigFieldWarning("currency", err)
 		} else {
 			e.currency = parsed
@@ -103,29 +103,37 @@ func (e *Engine) applyPersistedEndpointAndIdentity(cfg PersistedConfig) {
 }
 
 func (e *Engine) applyPersistedRoutingAndSchedule(cfg PersistedConfig) {
-	if strings.TrimSpace(cfg.ScheduleMode) != "" {
-		if sched, err := nodecore.ParseIdleMode(cfg.ScheduleMode); err != nil {
+	if strings.TrimSpace(string(cfg.ScheduleMode)) != "" {
+		if sched, err := nodecore.ParseIdleMode(string(cfg.ScheduleMode)); err != nil {
 			e.recordConfigFieldWarning("scheduleMode", err)
 		} else {
-			e.scheduleMode = string(sched)
-			e.scheduleConfigured = true
+			e.sched.scheduleMode = sched
+			e.sched.scheduleConfigured = true
 		}
 	}
 	if cfg.IdleThresholdSec > 0 {
-		e.idleThresholdSec = ClampIdleThreshold(cfg.IdleThresholdSec)
+		e.sched.idleThresholdSec = ClampIdleThreshold(cfg.IdleThresholdSec)
 	}
-	if strings.TrimSpace(cfg.ModelMode) != "" || len(cfg.SelectedModels) > 0 {
-		m, sel, err := parseModelPreferencesPreservingSelection(cfg.ModelMode, cfg.SelectedModels)
+	if strings.TrimSpace(string(cfg.ModelMode)) != "" || len(cfg.SelectedModels) > 0 {
+		m, sel, err := parseModelPreferencesPreservingSelection(string(cfg.ModelMode), nodecore.ModelIDStrings(cfg.SelectedModels))
 		if err != nil {
 			e.recordConfigFieldWarning("modelMode", err)
 		} else {
-			e.modelMode = string(m)
-			e.selectedModels = sel
+			e.modelMode = m
+			e.selectedModels = nodecore.ParseModelIDList(sel)
 		}
 	}
+	e.applyPersistedBackendsAndLanguage(cfg)
+}
+
+func (e *Engine) applyPersistedBackendsAndLanguage(cfg PersistedConfig) {
 	if cfg.EnabledBackends != nil {
-		e.enabledBackendsSet = true
-		e.enabledBackends = NormalizeBackendList(cfg.EnabledBackends)
+		if normBackends, err := NormalizeBackendList(nodecore.EngineBackendStrings(cfg.EnabledBackends)); err != nil {
+			e.recordConfigFieldWarning("enabledBackends", err)
+		} else {
+			e.enabledBackendsSet = true
+			e.enabledBackends = parseEngineBackendList(normBackends)
+		}
 	}
 	if strings.TrimSpace(cfg.Language) != "" {
 		if parsedLang, err := nodecore.ParseWorkerLanguage(cfg.Language); err != nil {
@@ -143,15 +151,15 @@ func (e *Engine) applyBootOverrides(boot BootConfig) {
 		if normGW, err := e.validateAndNormalizeGateway(boot.GatewayURL); err != nil {
 			e.recordConfigFieldWarning("gatewayUrl", err)
 		} else {
-			e.gatewayURL = normGW
+			e.gatewayURL = nodecore.GatewayURL(normGW)
 			e.bootGatewayPinned = true
 		}
 	}
 	if bootTok := strings.TrimSpace(boot.Token); bootTok != "" {
-		if bootTok != e.workerToken {
+		if nodecore.WorkerToken(bootTok) != e.workerToken {
 			e.accountEmail = ""
 		}
-		e.workerToken = bootTok
+		e.workerToken = nodecore.WorkerToken(bootTok)
 	}
 	if strings.TrimSpace(boot.WorkerName) != "" {
 		e.workerName = strings.TrimSpace(boot.WorkerName)
@@ -160,8 +168,12 @@ func (e *Engine) applyBootOverrides(boot BootConfig) {
 		e.selectedIDs = append([]string(nil), boot.Devices...)
 	}
 	if boot.EnabledBackends != nil {
-		e.enabledBackendsSet = true
-		e.enabledBackends = NormalizeBackendList(boot.EnabledBackends)
+		if normBackends, err := NormalizeBackendList(boot.EnabledBackends); err != nil {
+			e.recordConfigFieldWarning("enabledBackends", err)
+		} else {
+			e.enabledBackendsSet = true
+			e.enabledBackends = parseEngineBackendList(normBackends)
+		}
 	}
 	e.cdnModelsBaseURL = strings.TrimRight(strings.TrimSpace(boot.CDNModelsBaseURL), "/")
 	e.applyBootScheduleAndTimers(boot)
@@ -176,8 +188,8 @@ func (e *Engine) applyBootBootstrapOverrides(boot BootConfig) {
 		e.recordConfigFieldWarning("bootstrapUrls", err)
 		return
 	}
-	e.discoveredBootstrapURLs = nil
-	e.bootstrapURLs = normURLs
+	e.boot.discoveredBootstrapURLs = nil
+	e.boot.bootstrapURLs = normURLs
 }
 
 func (e *Engine) applyBootScheduleAndTimers(boot BootConfig) {
@@ -186,29 +198,29 @@ func (e *Engine) applyBootScheduleAndTimers(boot BootConfig) {
 		if err != nil {
 			e.recordConfigFieldWarning("modelMode", err)
 		} else {
-			e.modelMode = string(m)
-			e.selectedModels = sel
+			e.modelMode = m
+			e.selectedModels = nodecore.ParseModelIDList(sel)
 		}
 	}
 	if strings.TrimSpace(boot.ScheduleMode) != "" {
 		if sched, err := nodecore.ParseIdleMode(boot.ScheduleMode); err != nil {
 			e.recordConfigFieldWarning("scheduleMode", err)
 		} else {
-			e.scheduleMode = string(sched)
-			e.scheduleConfigured = true
+			e.sched.scheduleMode = sched
+			e.sched.scheduleConfigured = true
 		}
 	}
 	if boot.IdleThresholdSec > 0 {
-		e.idleThresholdSec = ClampIdleThreshold(boot.IdleThresholdSec)
+		e.sched.idleThresholdSec = ClampIdleThreshold(boot.IdleThresholdSec)
 	}
 	if boot.ReconnectDelay > 0 {
-		e.reconnectDelay = boot.ReconnectDelay
+		e.tunnelCoord.reconnectDelay = boot.ReconnectDelay
 	}
 	if boot.IdlePollInterval > 0 {
-		e.idlePollInterval = boot.IdlePollInterval
+		e.sched.idlePollInterval = boot.IdlePollInterval
 	}
 	if boot.PauseDrainTimeout > 0 {
-		e.pauseDrainTimeout = boot.PauseDrainTimeout
+		e.sched.pauseDrainTimeout = boot.PauseDrainTimeout
 	}
 }
 
@@ -216,18 +228,18 @@ func (e *Engine) buildPersistedConfigLocked() PersistedConfig {
 	return PersistedConfig{
 		GatewayURL:       e.gatewayURL,
 		GatewayPinned:    e.gatewayPinned,
-		BootstrapVersion: e.bootstrapVersion,
-		BootstrapURLs:    append([]string(nil), e.discoveredBootstrapURLs...),
+		BootstrapVersion: e.boot.bootstrapVersion,
+		BootstrapURLs:    append([]string(nil), e.boot.discoveredBootstrapURLs...),
 		WorkerToken:      e.workerToken,
 		AccountEmail:     e.accountEmail,
 		WorkerName:       e.workerName,
-		Currency:         string(e.currency),
+		Currency:         e.currency,
 		SelectedIDs:      append([]string(nil), e.selectedIDs...),
-		ScheduleMode:     e.scheduleMode,
-		IdleThresholdSec: e.idleThresholdSec,
+		ScheduleMode:     e.sched.scheduleMode,
+		IdleThresholdSec: e.sched.idleThresholdSec,
 		ModelMode:        e.modelMode,
-		SelectedModels:   append([]string(nil), e.selectedModels...),
-		EnabledBackends:  append([]string(nil), e.enabledBackends...),
+		SelectedModels:   append([]nodecore.ModelID(nil), e.selectedModels...),
+		EnabledBackends:  append([]nodecore.EngineBackend(nil), e.enabledBackends...),
 		Language:         e.language,
 		UIMode:           e.uiMode,
 	}
@@ -253,8 +265,18 @@ func (e *Engine) persistConfig() {
 }
 
 func (e *Engine) validateAndNormalizeGateway(raw string) (string, error) {
-	if e.gatewayClient != nil {
-		return e.gatewayClient.NormalizeGatewayURL(raw)
+	if e.boot.gatewayClient != nil {
+		return e.boot.gatewayClient.NormalizeGatewayURL(raw)
 	}
 	return nodecore.NormalizeGatewayURL(raw)
+}
+
+func parseEngineBackendList(raw []string) []nodecore.EngineBackend {
+	out := make([]nodecore.EngineBackend, 0, len(raw))
+	for _, b := range raw {
+		if clean := strings.TrimSpace(b); clean != "" {
+			out = append(out, nodecore.EngineBackend(clean))
+		}
+	}
+	return out
 }

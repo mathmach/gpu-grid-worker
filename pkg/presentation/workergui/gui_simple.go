@@ -138,7 +138,7 @@ func buildSimpleHostingBox(ctrl *guiController, parent *TFrameWidget, l GUILabel
 	ctrl.simpleModelListFrame = ctrl.simpleModelShell.TFrame(Style("Card.TFrame"), Padding(6))
 	GridColumnConfigure(ctrl.simpleModelListFrame, 0, Weight(1))
 	Place(ctrl.simpleModelListFrame.Window, X(0), Y(0))
-	ctrl.simpleCanvasState.winID = ctrl.simpleModelCanvas.CreateWindow(0, 0, Anchor("nw"), ItemWindow(ctrl.simpleModelShell.Window))
+	ctrl.simpleModelCanvas.CreateWindow(0, 0, Anchor("nw"), ItemWindow(ctrl.simpleModelShell.Window))
 	ctrl.simpleCanvasState.contentDirty = true
 
 	Grid(ctrl.simpleHwLbl, Row(0), Column(0), Sticky("w"), Pady("0 6"))

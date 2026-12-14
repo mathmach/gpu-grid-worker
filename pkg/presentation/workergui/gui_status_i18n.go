@@ -182,7 +182,7 @@ var simpleStatusEN = map[string]string{
 func FormatSimpleStatus(lang string, s worker.StatusSnapshot) string {
 	key := strings.ToUpper(strings.TrimSpace(s.Status))
 	if !s.Running {
-		if key == worker.StatusProbeError {
+		if key == worker.StatusProbeError || key == worker.SoloStatusError {
 			return lookupSimpleStatus(lang, key, s.Status)
 		}
 		return localizedPair(lang, "Pronto para iniciar", "Ready to start")

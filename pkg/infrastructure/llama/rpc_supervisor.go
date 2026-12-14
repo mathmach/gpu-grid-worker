@@ -71,15 +71,24 @@ func WaitForLocalTCP(ctx context.Context, proc *SupervisedProcess, port int, tim
 	defer ticker.Stop()
 
 	for time.Now().Before(deadline) {
-		if err := ctx.Err(); err != nil {
-			return err
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-proc.Done():
+			return fmt.Errorf("%s exited before TCP readiness: %s", name, proc.StderrTail())
+		default:
 		}
 		conn, err := net.DialTimeout("tcp", target, 250*time.Millisecond)
 		if err == nil {
 			if closeErr := conn.Close(); closeErr != nil {
 				return closeErr
 			}
-			return nil
+			select {
+			case <-proc.Done():
+				return fmt.Errorf("%s exited before TCP readiness: %s", name, proc.StderrTail())
+			default:
+				return nil
+			}
 		}
 		select {
 		case <-ctx.Done():

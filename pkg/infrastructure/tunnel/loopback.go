@@ -187,20 +187,30 @@ func ProbeServerHealth(ctx context.Context, client *http.Client, host string, po
 	if cleanHost == "" {
 		cleanHost = "127.0.0.1"
 	}
-	status := probeHTTPStatus(ctx, client, cleanHost, port, "/health")
+	status := probeHostPortHTTPStatus(ctx, client, cleanHost, port, "/health")
 	if status == http.StatusOK {
 		return true
 	}
 	if status != http.StatusNotFound {
 		return false
 	}
-	return probeHTTPStatus(ctx, client, cleanHost, port, "/v1/models") == http.StatusOK ||
-		probeHTTPStatus(ctx, client, cleanHost, port, "/") == http.StatusOK
+	return probeHostPortHTTPStatus(ctx, client, cleanHost, port, "/v1/models") == http.StatusOK ||
+		probeHostPortHTTPStatus(ctx, client, cleanHost, port, "/") == http.StatusOK
 }
 
-func probeHTTPStatus(ctx context.Context, client *http.Client, host string, port int, path string) int {
+func probeHostPortHTTPStatus(ctx context.Context, client *http.Client, host string, port int, path string) int {
 	hostPort := net.JoinHostPort(host, strconv.Itoa(port))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+hostPort+path, nil)
+	return ProbeHTTPStatus(ctx, client, "http://"+hostPort+path)
+}
+
+func ProbeHTTPStatus(ctx context.Context, client *http.Client, rawURL string) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if client == nil {
+		client = newNoRedirectLoopbackClient(1500 * time.Millisecond)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return 0
 	}
@@ -212,7 +222,9 @@ func probeHTTPStatus(ctx context.Context, client *http.Client, host string, port
 		closeCloserQuietly(resp.Body)
 		return 0
 	}
-	closeCloserQuietly(resp.Body)
+	if closeErr := resp.Body.Close(); closeErr != nil {
+		return 0
+	}
 	return resp.StatusCode
 }
 

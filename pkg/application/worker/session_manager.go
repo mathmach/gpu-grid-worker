@@ -4,13 +4,21 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"math/rand/v2"
+	"net/url"
 	"runtime"
 	"strings"
 	"time"
 
+	"github.com/mathmach/gpu-grid-worker/pkg/domain/derr"
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/nodecore"
 	"github.com/mathmach/gpu-grid-worker/pkg/protocol"
+)
+
+const (
+	gatewayPingInterval = 25 * time.Second
+	gatewayReadDeadline = 90 * time.Second
 )
 
 func ComputeReconnectBackoff(base time.Duration, attempt int) time.Duration {
@@ -66,7 +74,7 @@ func (e *Engine) workerLoop(
 		if receivedFrames {
 			attempt = 0
 		}
-		delay := ComputeReconnectBackoff(e.reconnectDelay, attempt)
+		delay := ComputeReconnectBackoff(e.tunnelCoord.reconnectDelay, attempt)
 		attempt++
 		e.markReconnecting(sessErr, delay)
 		if !sleepWithContext(ctx, delay) {
@@ -81,12 +89,19 @@ func (e *Engine) workerLoop(
 }
 
 func (e *Engine) resolveWorkerWSURL(gwHTTP string) (string, error) {
-	if e.gatewayClient != nil {
-		return e.gatewayClient.BuildWorkerWSURL(gwHTTP, e.allowInsecureWS)
+	if e.boot.gatewayClient != nil {
+		return e.boot.gatewayClient.BuildWorkerWSURL(gwHTTP, e.allowInsecureWS)
 	}
 	norm, err := nodecore.NormalizeGatewayURL(gwHTTP)
 	if err != nil {
 		return "", err
+	}
+	u, parseErr := url.Parse(norm)
+	if parseErr != nil {
+		return "", parseErr
+	}
+	if strings.EqualFold(u.Scheme, "http") && !e.allowInsecureWS && !nodecore.IsLocalOrPrivateGatewayHost(u.Hostname()) {
+		return "", derr.New(derr.CodeValidation, 400, "insecure ws:// to public gateway rejected; use https:// or enable allow_insecure_ws", nil)
 	}
 	ws := strings.Replace(norm, "https://", "wss://", 1)
 	ws = strings.Replace(ws, "http://", "ws://", 1)
@@ -120,7 +135,8 @@ func (e *Engine) bootstrapWorkerRuntimeAndPort(
 	idleNow := e.sampleIdleSeconds()
 	e.mu.Lock()
 	e.runtimeDir = runtimeDir
-	e.localPort = localPort
+	e.sup.localPort = localPort
+	e.sup.reservedRPCPort = localPort
 	e.idleSeconds = idleNow
 	logUnavail := e.updateIdleStatusLocked(idleNow)
 	e.setInitialAutoPauseFromIdleLocked(idleNow)
@@ -179,7 +195,7 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 }
 
 func (e *Engine) serveGatewaySession(ctx context.Context, wsURL, workerToken, workerName string, gpus []protocol.GpuInfo, localPort int) (string, bool, error) {
-	sock, err := e.tunnel.Dial(ctx, wsURL)
+	sock, keepalive, err := e.dialGatewaySessionSocket(ctx, wsURL)
 	if err != nil {
 		return "", false, err
 	}
@@ -206,7 +222,40 @@ func (e *Engine) serveGatewaySession(ctx context.Context, wsURL, workerToken, wo
 	if err := sendJSON(helloMsg); err != nil {
 		return "", false, err
 	}
-	return e.readGatewayFramesLoop(sessionCtx, sock, ts, sendJSON)
+	if keepalive != nil {
+		if err := keepalive.EnablePongDeadlineRefresh(gatewayReadDeadline); err != nil {
+			return "", false, err
+		}
+		go runGatewayPingLoop(sessionCtx, keepalive, sock, e.logger)
+	}
+	return e.readGatewayFramesLoop(sessionCtx, sock, keepalive, ts, sendJSON)
+}
+
+func (e *Engine) dialGatewaySessionSocket(ctx context.Context, wsURL string) (TunnelSocket, TunnelKeepalive, error) {
+	if e.tunnelCoord.tunnelKeepalive != nil {
+		return e.tunnelCoord.tunnelKeepalive.DialKeepalive(ctx, wsURL)
+	}
+	sock, err := e.tunnelCoord.tunnel.Dial(ctx, wsURL)
+	return sock, nil, err
+}
+
+func runGatewayPingLoop(ctx context.Context, keepalive TunnelKeepalive, sock TunnelSocket, logger *slog.Logger) {
+	ticker := time.NewTicker(gatewayPingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := keepalive.SendPing([]byte("hb"), 5*time.Second); err != nil {
+				logger.Warn("worker_ws_ping_failed", "error", err.Error())
+				if closeErr := sock.Close(); closeErr != nil {
+					logger.Debug("worker_ws_close_after_ping_failed", "error", closeErr.Error())
+				}
+				return
+			}
+		}
+	}
 }
 
 func closeSocketOnCancel(ctx context.Context, cleanupDone <-chan struct{}, sock TunnelSocket) {
@@ -223,9 +272,9 @@ func (e *Engine) teardownSession(cancelSession context.CancelFunc, cleanupDone c
 	cancelSession()
 	close(cleanupDone)
 	e.mu.Lock()
-	e.activeSendJSON = nil
-	if e.activeStreams == ts {
-		e.activeStreams = nil
+	e.tunnelCoord.activeSendJSON = nil
+	if e.tunnelCoord.activeStreams == ts {
+		e.tunnelCoord.activeStreams = nil
 	}
 	e.advanceSessionStateLocked(nodecore.WorkerClosed)
 	e.mu.Unlock()
@@ -246,8 +295,8 @@ func (e *Engine) prepareSessionHello(workerToken, workerName string, gpus []prot
 	e.idleSeconds = idleNow
 	e.updateIdleStatusLocked(idleNow)
 	e.setInitialAutoPauseFromIdleLocked(idleNow)
-	e.activeSendJSON = sendJSON
-	e.activeStreams = ts
+	e.tunnelCoord.activeSendJSON = sendJSON
+	e.tunnelCoord.activeStreams = ts
 	e.sessStateBlocks = 0
 	e.sessStateTokens = 0
 	e.sessStateComputeUnits = 0
@@ -267,9 +316,9 @@ func (e *Engine) prepareSessionHello(workerToken, workerName string, gpus []prot
 		e.status = "CONNECTED"
 		e.advanceSessionStateLocked(nodecore.WorkerIdle)
 	}
-	modelMode := e.modelMode
-	selectedModels := append([]string(nil), e.selectedModels...)
-	if normMode, normModels, err := nodecore.ParseModelSelection(e.modelMode, e.selectedModels); err == nil {
+	modelMode := string(e.modelMode)
+	selectedModels := nodecore.ModelIDStrings(e.selectedModels)
+	if normMode, normModels, err := nodecore.ParseModelSelection(modelMode, selectedModels); err == nil {
 		modelMode = string(normMode)
 		selectedModels = normModels
 	}
@@ -277,7 +326,7 @@ func (e *Engine) prepareSessionHello(workerToken, workerName string, gpus []prot
 
 	return protocol.ControlMsg{
 		Type:               protocol.ControlHello,
-		MachineID:          e.machineID,
+		MachineID:          string(e.machineID),
 		WorkerToken:        workerToken,
 		OS:                 runtime.GOOS,
 		Name:               workerName,
@@ -288,7 +337,7 @@ func (e *Engine) prepareSessionHello(workerToken, workerName string, gpus []prot
 		DiskFreeProbed:     e.diskFreeProbed,
 		ModelMode:          modelMode,
 		SelectedModels:     selectedModels,
-		ScheduleMode:       e.scheduleMode,
+		ScheduleMode:       string(e.sched.scheduleMode),
 		Paused:             paused,
 		PauseReason:        pauseReason,
 	}
@@ -299,9 +348,14 @@ func (e *Engine) logSessionConnected(wsURL string, hello protocol.ControlMsg) {
 		wsURL, e.machineID, strings.ToUpper(hello.ModelMode), hello.SupportedBackends)
 }
 
-func (e *Engine) readGatewayFramesLoop(sessionCtx context.Context, sock TunnelSocket, ts *tunnelStreams, sendJSON func(protocol.ControlMsg) error) (string, bool, error) {
+func (e *Engine) readGatewayFramesLoop(sessionCtx context.Context, sock TunnelSocket, keepalive TunnelKeepalive, ts *tunnelStreams, sendJSON func(protocol.ControlMsg) error) (string, bool, error) {
 	receivedFrames := false
 	for {
+		if keepalive != nil {
+			if err := keepalive.SetReadDeadline(time.Now().Add(gatewayReadDeadline)); err != nil {
+				return "", receivedFrames, err
+			}
+		}
 		isBinary, data, err := sock.ReadFrame()
 		if err != nil {
 			return "", receivedFrames, err
@@ -327,7 +381,7 @@ func (e *Engine) handleControlFrame(sessionCtx context.Context, ctrl protocol.Co
 	case protocol.ControlRejected:
 		return ctrl.Reason
 	case protocol.ControlTunnelOpen:
-		ts.openStream(protocol.ExtractTraceParent(sessionCtx, ctrl), ctrl.StreamID, ctrl.TunnelTarget)
+		ts.openStreamAsync(protocol.ExtractTraceParent(sessionCtx, ctrl), ctrl.StreamID, ctrl.TunnelTarget)
 	case protocol.ControlTunnelClose:
 		ts.closeStream(ctrl.StreamID, ctrl.Reason)
 	case protocol.ControlConfigureSoloEngine:
@@ -354,7 +408,7 @@ func (e *Engine) applyGatewayState(ctrl protocol.ControlMsg) {
 		if ctrl.StateSeq > 0 {
 			e.lastWorkerStateSeq = ctrl.StateSeq
 		}
-		e.poolID = ctrl.PoolID
+		e.poolID = nodecore.PoolID(strings.TrimSpace(ctrl.PoolID))
 		if ctrl.AccountEmail != "" && ctrl.AccountEmail != e.accountEmail {
 			e.accountEmail = ctrl.AccountEmail
 			cfgChanged = true
@@ -377,12 +431,12 @@ func (e *Engine) applyGatewayState(ctrl protocol.ControlMsg) {
 }
 
 func (e *Engine) applyWorkerStateViewLocked(stateSeq uint64, msgExecMode string, w *protocol.WorkerView) {
-	if !e.pauseDraining {
+	if !e.sched.pauseDraining {
 		e.status = w.Status
 	}
 	e.poolRole = w.PoolRole
 	e.meshRole = w.MeshRole
-	e.activeModelID = w.ModelID
+	e.activeModelID = nodecore.ModelID(nodecore.NormalizeModelID(w.ModelID))
 	e.waitingReason = w.WaitingReason
 	e.missingVramMiB = w.MissingVramMiB
 	e.orderBookRank = w.OrderBookRank
@@ -410,7 +464,7 @@ func (e *Engine) applyWorkerStateViewLocked(stateSeq uint64, msgExecMode string,
 }
 
 func (e *Engine) syncSessionStateFromGatewayLocked(w *protocol.WorkerView) {
-	if e.pauseDraining {
+	if e.sched.pauseDraining {
 		e.advanceSessionStateLocked(nodecore.WorkerPauseDraining)
 		return
 	}
@@ -423,7 +477,7 @@ func (e *Engine) syncSessionStateFromGatewayLocked(w *protocol.WorkerView) {
 		e.advanceSessionStateLocked(nodecore.WorkerQuarantined)
 		return
 	}
-	if w.PoolID != "" || e.poolID != "" {
+	if w.PoolID != "" || !e.poolID.IsZero() {
 		e.advanceSessionStateLocked(nodecore.WorkerInPool)
 		return
 	}
@@ -436,7 +490,7 @@ func (e *Engine) applyExecutionModeLocked(msgExecMode string, w *protocol.Worker
 		e.executionMode = w.ExecutionMode
 	case msgExecMode != "":
 		e.executionMode = msgExecMode
-	case e.soloPort > 0:
+	case e.sup.soloPort > 0:
 		e.executionMode = protocol.ExecutionModeSolo
 	case w.PoolID != "":
 		e.executionMode = protocol.ExecutionModeMesh
@@ -487,7 +541,7 @@ func (e *Engine) applyJobCredit(ctrl protocol.ControlMsg) {
 	if ctrl.ClearingPer1M > 0 {
 		e.clearingPer1M = ctrl.ClearingPer1M
 	}
-	pLabel := cmp.Or(ctrl.PoolID, e.poolID)
+	pLabel := cmp.Or(ctrl.PoolID, string(e.poolID))
 	e.mu.Unlock()
 
 	e.addLog("[%s] %d CU (%d blocks @ Clearing %.3f Cr/1M) -> +%.6f Cr (Balance: %.6f Cr)",

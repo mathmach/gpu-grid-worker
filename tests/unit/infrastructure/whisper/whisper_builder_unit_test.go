@@ -10,20 +10,16 @@ import (
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/nodecore"
 	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/llama"
 	"github.com/mathmach/gpu-grid-worker/pkg/infrastructure/whisper"
+	"github.com/mathmach/gpu-grid-worker/tests/unit/testkit"
 )
 
-func hasCode(err error, code derr.Code) bool {
-	appErr, ok := derr.AsAppError(err)
-	return ok && appErr.Code == code
-}
-
-func TestWhisperBinaryNameRunnerAndBackendFactoryValidationGuards(t *testing.T) {
-	binName := whisper.BinaryFileName()
-	if runtime.GOOS == "windows" && binName != "whisper-server.exe" {
-		t.Fatalf("expected whisper-server.exe on windows, got %q", binName)
+func TestWhisperBinaryNameAndLocalRunnerGuards(t *testing.T) {
+	wantBin := "whisper-server"
+	if runtime.GOOS == "windows" {
+		wantBin = "whisper-server.exe"
 	}
-	if runtime.GOOS != "windows" && binName != "whisper-server" {
-		t.Fatalf("expected whisper-server on unix, got %q", binName)
+	if binName := whisper.BinaryFileName(); binName != wantBin {
+		t.Fatalf("expected %q, got %q", wantBin, binName)
 	}
 
 	cb := llama.NewPoolBootCircuitBreaker(2, 5*time.Second)
@@ -43,15 +39,18 @@ func TestWhisperBinaryNameRunnerAndBackendFactoryValidationGuards(t *testing.T) 
 		ListenPort:     18900,
 		StartupTimeout: 2 * time.Second,
 	})
-	if !hasCode(soloErr, derr.CodeUpstreamFailure) || derr.StatusOf(soloErr) != 502 {
+	if !testkit.HasCode(soloErr, derr.CodeUpstreamFailure) || derr.StatusOf(soloErr) != 502 {
 		t.Fatalf("expected 502 CodeUpstreamFailure when whisper-server binary is absent, got %v", soloErr)
 	}
+}
 
+func TestWhisperBackendFactoryValidationGuards(t *testing.T) {
 	var nilFactory *whisper.BackendFactory
 	if nilFactory.IsReady() {
 		t.Fatal("expected nil BackendFactory.IsReady() == false")
 	}
 
+	cb := llama.NewPoolBootCircuitBreaker(2, 5*time.Second)
 	factory := whisper.NewBackendFactory("", "/opt/whisper/lib").
 		WithBootBreaker(cb).
 		WithBaseEnv([]string{"VK_ICD_FILENAMES=/etc/vulkan/icd.d/nvidia.json"})
@@ -59,6 +58,21 @@ func TestWhisperBinaryNameRunnerAndBackendFactoryValidationGuards(t *testing.T) 
 		t.Fatal("expected unconfigured BackendFactory.IsReady() == false")
 	}
 
+	assertWhisperFormats(t, factory)
+
+	_, poolErr := factory.SpawnPool(context.Background(), nodecore.PoolLaunchSpec{
+		PoolID:     "pool-whisper-1",
+		ModelPath:  "virtual/whisper-large-v3.gguf",
+		ListenPort: 18901,
+		Devices:    []string{"Vulkan0"},
+	})
+	if !testkit.HasCode(poolErr, derr.CodeValidation) || derr.StatusOf(poolErr) != 400 {
+		t.Fatalf("expected 400 CodeValidation when spawning pool without whisper-server binary, got %v", poolErr)
+	}
+}
+
+func assertWhisperFormats(t *testing.T, factory *whisper.BackendFactory) {
+	t.Helper()
 	for _, supported := range []nodecore.ModelFormat{
 		nodecore.FormatGGUF,
 		nodecore.FormatWeightsBin,
@@ -76,15 +90,5 @@ func TestWhisperBinaryNameRunnerAndBackendFactoryValidationGuards(t *testing.T) 
 		if factory.SupportsFormat(unsupported) {
 			t.Fatalf("expected whisper BackendFactory to reject format %q", unsupported)
 		}
-	}
-
-	_, poolErr := factory.SpawnPool(context.Background(), nodecore.PoolLaunchSpec{
-		PoolID:     "pool-whisper-1",
-		ModelPath:  "virtual/whisper-large-v3.gguf",
-		ListenPort: 18901,
-		Devices:    []string{"Vulkan0"},
-	})
-	if !hasCode(poolErr, derr.CodeValidation) || derr.StatusOf(poolErr) != 400 {
-		t.Fatalf("expected 400 CodeValidation when spawning pool without whisper-server binary, got %v", poolErr)
 	}
 }

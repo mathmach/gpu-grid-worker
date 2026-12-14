@@ -1,0 +1,11 @@
+.git/
+dist/
+build/
+out/
+data/
+assets/
+.vscode/
+.env*
+*.exe
+*.dll
+*.so

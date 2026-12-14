@@ -67,12 +67,29 @@ func (id *MachineID) UnmarshalJSON(b []byte) error {
 	return unmarshalNominal(id, b, "machineId", ParseMachineID)
 }
 
-func ShortMachineKey(machineID string) string {
-	m := strings.TrimSpace(machineID)
+func (id MachineID) ShortKey() string {
+	m := strings.TrimSpace(string(id))
 	if len(m) > 12 {
 		return m[:12]
 	}
 	return m
+}
+
+func ShortMachineKey(machineID string) string {
+	return MachineID(machineID).ShortKey()
+}
+
+func HasCachedDigest(cached []SHA256Digest, target SHA256Digest) bool {
+	cleanTarget := strings.ToLower(strings.TrimSpace(string(target)))
+	if cleanTarget == "" {
+		return false
+	}
+	for _, item := range cached {
+		if strings.EqualFold(strings.TrimSpace(string(item)), cleanTarget) {
+			return true
+		}
+	}
+	return false
 }
 
 func ParseSHA256Digest(raw string) (SHA256Digest, error) {

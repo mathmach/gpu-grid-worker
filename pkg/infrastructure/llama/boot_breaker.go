@@ -85,20 +85,6 @@ func (p *PoolBootCircuitBreaker) AllowAbortable(key string) (func(success bool),
 	return done, abort, nil
 }
 
-func (p *PoolBootCircuitBreaker) Execute(key string, fn func() error) error {
-	done, err := p.Allow(key)
-	if err != nil {
-		return err
-	}
-	succeeded := false
-	defer func() {
-		done(succeeded)
-	}()
-	runErr := fn()
-	succeeded = runErr == nil
-	return runErr
-}
-
 func (p *PoolBootCircuitBreaker) State(key string) resilience.CircuitState {
 	if p == nil {
 		return resilience.CircuitClosed

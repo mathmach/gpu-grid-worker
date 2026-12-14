@@ -16,12 +16,12 @@ func (e *Engine) openMeshPeerRelayListeners(
 	if len(peers) == 0 {
 		return nil, nil, 0, nil
 	}
-	relayTransport := e.loopbackRelay
+	relayTransport := e.tunnelCoord.loopbackRelay
 	if relayTransport == nil {
 		return nil, nil, 0, derr.New(derr.CodeUpstreamFailure, 503, "loopback relay listener transport is not configured", nil)
 	}
 	e.mu.Lock()
-	ts := e.activeStreams
+	ts := e.tunnelCoord.activeStreams
 	e.mu.Unlock()
 	if ts == nil {
 		return nil, nil, 0, derr.New(derr.CodeUpstreamFailure, 503, "worker tunnel session is not active for MESH relay", nil)
@@ -122,7 +122,7 @@ func (ts *tunnelStreams) checkRelayStreamAllowed() string {
 	}
 	ts.eng.mu.Lock()
 	paused, _ := ts.eng.effectivePauseLocked()
-	draining := ts.eng.pauseDraining
+	draining := ts.eng.sched.pauseDraining
 	running := ts.eng.running
 	ts.eng.mu.Unlock()
 	if !running || paused || draining {

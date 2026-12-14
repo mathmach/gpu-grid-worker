@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -14,14 +15,25 @@ import (
 
 	"github.com/mathmach/gpu-grid-worker/pkg/application/worker"
 	"github.com/mathmach/gpu-grid-worker/pkg/domain/derr"
+	"github.com/mathmach/gpu-grid-worker/pkg/domain/nodecore"
 	"github.com/mathmach/gpu-grid-worker/pkg/presentation/workeri18n"
 )
 
 const LocalIPCAuthHeader = "X-Grid-Worker-Local"
 
 func CheckAlreadyRunning(controlAddr string) (bool, int) {
-	baseURL := "http://" + strings.TrimSpace(controlAddr)
-	client := &http.Client{Timeout: 250 * time.Millisecond}
+	trimmed := strings.TrimSpace(controlAddr)
+	if !isAllowedLoopbackHostPort(trimmed) {
+		return false, 0
+	}
+	baseURL := "http://" + trimmed
+	client := &http.Client{
+		Timeout:   250 * time.Millisecond,
+		Transport: &http.Transport{Proxy: nil},
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	resp, err := client.Get(baseURL + "/api/ping")
 	if err != nil {
 		return false, 0
@@ -33,7 +45,7 @@ func CheckAlreadyRunning(controlAddr string) (bool, int) {
 		PID       int    `json:"pid"`
 		MachineID string `json:"machineId"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
 		return false, 0
 	}
 	if out.Status != "running" || out.PID <= 0 || !strings.HasPrefix(strings.TrimSpace(out.MachineID), "m-") {
@@ -41,6 +53,13 @@ func CheckAlreadyRunning(controlAddr string) (bool, int) {
 	}
 	notifyFocusBestEffort(client, baseURL)
 	return true, out.PID
+}
+
+func isAllowedLoopbackHostPort(rawAddr string) bool {
+	if _, portStr, err := net.SplitHostPort(rawAddr); err != nil || strings.TrimSpace(portStr) == "" {
+		return false
+	}
+	return isAllowedLoopbackHost(rawAddr)
 }
 
 func notifyFocusBestEffort(client *http.Client, baseURL string) {
@@ -51,6 +70,12 @@ func notifyFocusBestEffort(client *http.Client, baseURL string) {
 	focusReq.Header.Set(LocalIPCAuthHeader, "1")
 	focusResp, err := client.Do(focusReq)
 	if err != nil {
+		return
+	}
+	if _, copyErr := io.Copy(io.Discard, io.LimitReader(focusResp.Body, 64<<10)); copyErr != nil {
+		if closeErr := focusResp.Body.Close(); closeErr != nil {
+			return
+		}
 		return
 	}
 	if closeErr := focusResp.Body.Close(); closeErr != nil {
@@ -79,6 +104,7 @@ func NewHandler(eng *worker.Engine, focusCh chan<- struct{}, logger *slog.Logger
 	apiMux.HandleFunc("/api/focus", h.handleFocus)
 	apiMux.HandleFunc("/api/status", h.handleStatus)
 	apiMux.HandleFunc("/api/config", h.handleConfig)
+	apiMux.HandleFunc("/", h.handleNotFound)
 
 	rootMux := http.NewServeMux()
 	rootMux.HandleFunc("/auth/callback", h.handleBrowserAuthCallback)
@@ -125,8 +151,21 @@ func isAllowedLoopbackHost(rawHost string) bool {
 		}
 		host = parsedHost
 	}
-	host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
-	return host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost")
+	if strings.HasPrefix(host, "[") || strings.HasSuffix(host, "]") {
+		if !strings.HasPrefix(host, "[") || !strings.HasSuffix(host, "]") {
+			return false
+		}
+		addr, err := netip.ParseAddr(host[1 : len(host)-1])
+		return err == nil && addr.Is6() && addr.IsLoopback()
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.IsLoopback()
+	}
+	return strings.EqualFold(host, "localhost")
+}
+
+func (h *Handler) handleNotFound(rw http.ResponseWriter, req *http.Request) {
+	workeri18n.WriteError(rw, req, h.logger, derr.New(derr.CodeNotFound, http.StatusNotFound, "endpoint not found", nil))
 }
 
 func isMutatingHTTPMethod(method string) bool {
@@ -184,34 +223,12 @@ func (h *Handler) handleConfig(rw http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) buildStatusResponse(snap worker.StatusSnapshot) statusResponse {
-	soloStatus, soloModel := deriveSoloState(snap)
-	snap.SoloEngineStatus = soloStatus
-	snap.SoloModelID = soloModel
-	snap.PauseDraining = snap.PauseDraining || isPauseDraining(snap.Status)
+	snap.SoloEngineStatus = cmp.Or(strings.TrimSpace(snap.SoloEngineStatus), worker.SoloStatusIdle)
+	snap.PauseDraining = nodecore.IsPauseDrainingStatus(snap.PauseDraining, snap.Status)
 	return statusResponse{
 		StatusSnapshot:  snap,
 		EnabledBackends: nonNilStrings(snap.EnabledBackends),
 	}
-}
-
-func deriveSoloState(snap worker.StatusSnapshot) (string, string) {
-	soloSt := strings.ToUpper(strings.TrimSpace(snap.SoloEngineStatus))
-	if soloSt != "" && soloSt != worker.SoloStatusIdle {
-		return soloSt, cmp.Or(snap.SoloModelID, snap.ActiveModelID)
-	}
-	st := strings.ToUpper(strings.TrimSpace(snap.Status))
-	if st == worker.SoloStatusPulling || st == worker.SoloStatusStarting || st == worker.SoloStatusReady {
-		return st, cmp.Or(snap.SoloModelID, snap.ActiveModelID)
-	}
-	if strings.EqualFold(snap.ExecutionMode, "SOLO") {
-		return worker.SoloStatusReady, cmp.Or(snap.SoloModelID, snap.ActiveModelID)
-	}
-	return worker.SoloStatusIdle, ""
-}
-
-func isPauseDraining(status string) bool {
-	st := strings.ToUpper(strings.TrimSpace(status))
-	return st == worker.StatusPauseDraining || st == "DRAINING"
 }
 
 func nonNilStrings(in []string) []string {

@@ -97,11 +97,12 @@ func buildModelHubSection(ctx context.Context, ctrl *guiController, l GUILabels)
 	ctrl.applyModelBtn = ctrl.hubActions.TButton(Style("Start.TButton"), Txt(l.ApplyModels), Command(func() {
 		sel := ctrl.selectedModelSlice()
 		mode := ctrl.modelMode
+		editGen := ctrl.synced.modelEditGen
 		go func() {
 			err := ctrl.eng.UpdateModelPreferences(mode, sel)
 			ctrl.postUI(func() {
 				ctrl.setActionError(err)
-				if err == nil {
+				if err == nil && ctrl.synced.modelEditGen == editGen {
 					ctrl.commitModelBaseline(mode, sel)
 				}
 				ctrl.syncUI()

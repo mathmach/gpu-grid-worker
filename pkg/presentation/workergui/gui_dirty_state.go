@@ -11,15 +11,17 @@ import (
 )
 
 type syncedFormBaseline struct {
-	gwURL       string
-	workerToken string
-	workerName  string
-	idleSecText string
-	modelMode   string
-	modelsSig   string
-	gpusSig     string
-	modelsDirty bool
-	gpusDirty   bool
+	gwURL        string
+	workerToken  string
+	workerName   string
+	idleSecText  string
+	modelMode    string
+	modelsSig    string
+	gpusSig      string
+	modelsDirty  bool
+	gpusDirty    bool
+	modelEditGen uint64
+	gpuEditGen   uint64
 }
 
 type cachedUIWidgetState struct {
@@ -71,15 +73,15 @@ func (g *guiController) initBaseline(s worker.StatusSnapshot) {
 	if s.ModelMode == protocol.ModelModeMulti {
 		mode = protocol.ModelModeMulti
 	}
-	g.synced = syncedFormBaseline{
-		gwURL:       s.GatewayURL,
-		workerToken: s.WorkerToken,
-		workerName:  s.WorkerName,
-		idleSecText: strconv.Itoa(s.IdleThresholdSec),
-		modelMode:   mode,
-		modelsSig:   normalizeSortedSig(s.SelectedModels),
-		gpusSig:     normalizeLowerSortedSig(s.SelectedIDs),
-	}
+	g.synced.gwURL = s.GatewayURL
+	g.synced.workerToken = s.WorkerToken
+	g.synced.workerName = s.WorkerName
+	g.synced.idleSecText = strconv.Itoa(s.IdleThresholdSec)
+	g.synced.modelMode = mode
+	g.synced.modelsSig = normalizeSortedSig(s.SelectedModels)
+	g.synced.gpusSig = normalizeLowerSortedSig(s.SelectedIDs)
+	g.synced.modelsDirty = false
+	g.synced.gpusDirty = false
 }
 
 func syncEntryIfClean(entry *TEntryWidget, prevSynced *string, nextVal string) {
@@ -100,8 +102,18 @@ func syncEntryIfClean(entry *TEntryWidget, prevSynced *string, nextVal string) {
 	}
 }
 
-func syncCheckIfClean(cb *TCheckbuttonWidget, dirty bool, nextVal string) {
-	if cb == nil || dirty {
+func syncEntryForce(entry *TEntryWidget, prevSynced *string, nextVal string) {
+	if entry == nil {
+		return
+	}
+	if entry.Textvariable() != nextVal {
+		entry.Configure(Textvariable(nextVal))
+	}
+	*prevSynced = nextVal
+}
+
+func syncCheckIfClean(cb *TCheckbuttonWidget, nextVal string) {
+	if cb == nil {
 		return
 	}
 	if cb.Variable() != nextVal {
@@ -164,26 +176,23 @@ func (g *guiController) syncWidgetsFromSnapshot(s worker.StatusSnapshot) {
 }
 
 func normalizeSortedSig(items []string) string {
+	return normalizeSignature(items, false)
+}
+
+func normalizeLowerSortedSig(items []string) string {
+	return normalizeSignature(items, true)
+}
+
+func normalizeSignature(items []string, lower bool) string {
 	if len(items) == 0 {
 		return ""
 	}
 	cp := make([]string, 0, len(items))
 	for _, item := range items {
 		if t := strings.TrimSpace(item); t != "" {
-			cp = append(cp, t)
-		}
-	}
-	sort.Strings(cp)
-	return strings.Join(cp, ",")
-}
-
-func normalizeLowerSortedSig(items []string) string {
-	if len(items) == 0 {
-		return ""
-	}
-	cp := make([]string, 0, len(items))
-	for _, item := range items {
-		if t := strings.ToLower(strings.TrimSpace(item)); t != "" {
+			if lower {
+				t = strings.ToLower(t)
+			}
 			cp = append(cp, t)
 		}
 	}

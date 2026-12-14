@@ -29,9 +29,13 @@ type PoolLaunchSpec struct {
 	LDLibraryPath string
 }
 
-type RunningPoolProcess interface {
+type RunningProcess interface {
 	Stop()
 	Done() <-chan struct{}
+}
+
+type RunningPoolProcess interface {
+	RunningProcess
 	StderrTail() string
 	MarkBootOutcome(success bool)
 }
